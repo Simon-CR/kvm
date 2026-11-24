@@ -138,7 +138,7 @@ export const useUiStore = create<UIState>()(
       setAttachedVirtualKeyboardVisibility: enabled =>
         set({ isAttachedVirtualKeyboardVisible: enabled }),
 
-      barsPinned: false,
+      barsPinned: true,
       setBarsPinned: pinned => set({ barsPinned: pinned }),
       barsTemporarilyVisible: false,
       setBarsTemporarilyVisible: visible => set({ barsTemporarilyVisible: visible }),
