@@ -89,23 +89,34 @@ func (m *KeyboardMacro) Validate() error {
 }
 
 type Config struct {
-	STUN                       string                 `json:"stun"`
-	TurnServers                []TurnServer           `json:"turn_servers"`
-	JigglerEnabled             bool                   `json:"jiggler_enabled"`
-	UpdateDownloadProxy        string                 `json:"update_download_proxy"`
-	HashedPassword             string                 `json:"hashed_password"`
-	LocalAuthToken             string                 `json:"local_auth_token"`
-	LocalAuthMode              string                 `json:"localAuthMode"` // TODO: fix it with migration
-	LocalLoopbackOnly          bool                   `json:"local_loopback_only"`
-	UsbEnhancedDetection       bool                   `json:"usb_enhanced_detection"`
-	WakeOnLanDevices           []WakeOnLanDevice      `json:"wake_on_lan_devices"`
-	KeyboardMacros             []KeyboardMacro        `json:"keyboard_macros"`
-	KeyboardLayout             string                 `json:"keyboard_layout"`
-	EdidString                 string                 `json:"hdmi_edid_string"`
-	ForceHpd                   bool                   `json:"force_hpd"`
-	ActiveExtension            string                 `json:"active_extension"`
-	DisplayRotation            string                 `json:"display_rotation"`
-	DisplayMaxBrightness       int                    `json:"display_max_brightness"`
+	STUN                 string       `json:"stun"`
+	TurnServers          []TurnServer `json:"turn_servers"`
+	JigglerEnabled       bool         `json:"jiggler_enabled"`
+	UpdateDownloadProxy  string       `json:"update_download_proxy"`
+	HashedPassword       string       `json:"hashed_password"`
+	LocalAuthToken       string       `json:"local_auth_token"`
+	LocalAuthMode        string       `json:"localAuthMode"` // TODO: fix it with migration
+	LocalLoopbackOnly    bool         `json:"local_loopback_only"`
+	UsbEnhancedDetection bool         `json:"usb_enhanced_detection"`
+	// UsbEmulationEnabled is the user's intent, not the observed state. configfs
+	// clears udc_name whenever an attach fails, so "no gadget attached" cannot
+	// tell a deliberate shutdown apart from a broken attach. The watchdog needs
+	// the intent to know which of the two it is looking at.
+	UsbEmulationEnabled bool              `json:"usb_emulation_enabled"`
+	WakeOnLanDevices    []WakeOnLanDevice `json:"wake_on_lan_devices"`
+	KeyboardMacros      []KeyboardMacro   `json:"keyboard_macros"`
+	KeyboardLayout      string            `json:"keyboard_layout"`
+	// KeyboardFormFactor is the physical key arrangement the on-screen keyboard
+	// mirrors: ANSI (US), ISO (Europe) or JIS (Japan). It is independent of
+	// KeyboardLayout, which selects the character mapping of a language.
+	KeyboardFormFactor string `json:"keyboard_form_factor"`
+	EdidString         string `json:"hdmi_edid_string"`
+	ForceHpd           bool   `json:"force_hpd"`
+	ActiveExtension    string `json:"active_extension"`
+	DisplayRotation    string `json:"display_rotation"`
+	// DisplayBrightnessPercent is the backlight percentage (0-100), the same unit the
+	// touchscreen slider and the web UI slider use.
+	DisplayBrightnessPercent   int                    `json:"display_brightness_percent"`
 	DisplayDimAfterSec         int                    `json:"display_dim_after_sec"`
 	DisplayOffAfterSec         int                    `json:"display_off_after_sec"`
 	TLSMode                    string                 `json:"tls_mode"` // options: "self-signed", "user-defined", ""
@@ -120,6 +131,8 @@ type Config struct {
 	ZeroTierAutoStart          bool                   `json:"zerotier_autostart"`
 	FrpcAutoStart              bool                   `json:"frpc_autostart"`
 	FrpcToml                   string                 `json:"frpc_toml"`
+	NpcAutoStart               bool                   `json:"npc_autostart"`
+	NpcArgs                    string                 `json:"npc_args"`
 	CloudflaredAutoStart       bool                   `json:"cloudflared_autostart"`
 	CloudflaredToken           string                 `json:"cloudflared_token"`
 	IO0Status                  bool                   `json:"io0_status"`
@@ -128,23 +141,68 @@ type Config struct {
 	TimeZone                   string                 `json:"time_zone"`
 	LEDGreenMode               string                 `json:"led_green_mode"`
 	LEDYellowMode              string                 `json:"led_yellow_mode"`
-	AutoMountImage             *AutoMountImageConfig  `json:"auto_mount_image,omitempty"`
+	AutoMountImage             *AutoMountImageConfig  `json:"auto_mount_image"`
 	EasytierAutoStart          bool                   `json:"easytier_autostart"`
 	EasytierConfig             EasytierConfig         `json:"easytier_config"`
 	VntAutoStart               bool                   `json:"vnt_autostart"`
 	VntConfig                  VntConfig              `json:"vnt_config"`
+	Vnt2AutoStart              bool                   `json:"vnt2_autostart"`
+	Vnt2Config                 Vnt2Config             `json:"vnt2_config"`
 	WireguardAutoStart         bool                   `json:"wireguard_autostart"`
 	WireguardConfig            WireguardConfig        `json:"wireguard_config"`
 	NetbirdAutoStart           bool                   `json:"netbird_autostart"`
 	NetbirdManagementURL       string                 `json:"netbird_management_url"`
 	NpuAppEnabled              bool                   `json:"npu_app_enabled"`
 	Firewall                   *FirewallConfig        `json:"firewall"`
-	APIKey                     string                 `json:"api_key"`
+	APIKey                     string                 `json:"api_key"`                // MCP-only API key, used by mcp.go
+	MCPDisabled                bool                   `json:"mcp_disabled,omitempty"` // MCP server off; the zero value keeps it enabled for existing configs
 	PersistedVirtualMediaState *VirtualMediaState     `json:"persisted_virtual_media_state,omitempty"`
 	SerialBaudRate             int                    `json:"serial_baud_rate,omitempty"`
 	SerialDataBits             int                    `json:"serial_data_bits,omitempty"`
-	SerialStopBits             string                 `json:"serial_stop_bits,omitempty"` // "1", "1.5", "2"
-	SerialParity               string                 `json:"serial_parity,omitempty"`   // "none", "odd", "even", "mark", "space"
+	SerialStopBits             string                 `json:"serial_stop_bits,omitempty"`    // "1", "1.5", "2"
+	SerialParity               string                 `json:"serial_parity,omitempty"`       // "none", "odd", "even", "mark", "space"
+	SerialPortEnabled          bool                   `json:"serial_port_enabled,omitempty"` // user intent: keep the serial port open across reloads and reboots
+	// MobileVirtualMouse holds the mobile virtual mouse overlay layout so the
+	// widget positions survive reloads and are shared by every browser.
+	MobileVirtualMouse *MobileVirtualMouseConfig `json:"mobile_virtual_mouse,omitempty"`
+	// TotpEnabled turns the second factor on for local logins. TotpSecret is the
+	// base32 key the authenticator app holds, TotpLastStep is the highest time
+	// step already accepted (replay guard), and TotpRecoveryCodes holds the
+	// sha256 hashes of the single-use recovery codes. Only hashes are stored: a
+	// leaked config file must not hand out usable codes.
+	TotpEnabled       bool     `json:"totp_enabled"`
+	TotpSecret        string   `json:"totp_secret"`
+	TotpLastStep      int64    `json:"totp_last_step"`
+	TotpRecoveryCodes []string `json:"totp_recovery_codes"`
+
+	KvmSwitch *KvmSwitchConfig `json:"kvm_switch,omitempty"`
+}
+
+// MobileVirtualMouseConfig is the persisted virtual mouse overlay layout.
+type MobileVirtualMouseConfig struct {
+	Enabled bool                                `json:"enabled"` // master switch: show the widgets at all
+	Speed   float64                             `json:"speed"`   // joystick speed multiplier
+	Widgets map[string]MobileVirtualMouseWidget `json:"widgets"`
+}
+
+// MobileVirtualMouseWidget is one widget's placement and appearance. Positions
+// are fractions of the overlay area so the layout survives any screen size.
+type MobileVirtualMouseWidget struct {
+	X       float64 `json:"x"`
+	Y       float64 `json:"y"`
+	Scale   float64 `json:"scale"`
+	Opacity float64 `json:"opacity"`
+	Enabled bool    `json:"enabled"`
+}
+
+type KvmSwitchConfig struct {
+	Enabled         bool           `json:"enabled"`
+	SwitchIP        string         `json:"switch_ip"`
+	SwitchPort      int            `json:"switch_port"`
+	TotalPorts      int            `json:"total_ports"`
+	PortNames       map[int]string `json:"port_names"`
+	HotkeysEnabled  bool           `json:"hotkeys_enabled"`
+	PollIntervalSec int            `json:"poll_interval_sec"`
 }
 
 type AutoMountImageConfig struct {
@@ -196,6 +254,29 @@ type VntConfig struct {
 	Password   string `json:"password"`
 }
 
+// Vnt2Config is the config for vnt2 (vnt 2.x). It is completely separate from
+// VntConfig: the two tools never share state.
+type Vnt2Config struct {
+	NetworkCode string `json:"network_code"`
+	DeviceId    string `json:"device_id"`
+	Name        string `json:"name"`
+	ServerAddr  string `json:"server_addr"`
+	ConfigMode  string `json:"config_mode"` // "params" | "file" | "sub"
+	ConfigFile  string `json:"config_file"` // TOML text, not INI
+	SubLink     string `json:"sub_link"`    // server-issued subscription link, used by "sub" mode
+	Password    string `json:"password"`
+	// CtrlPort nil means never configured (fall back to vnt2DefaultCtrlPort),
+	// 0 means explicitly disabled so vnt2_ctrl has nothing to talk to.
+	CtrlPort *int `json:"ctrl_port,omitempty"`
+}
+
+func (c Vnt2Config) effectiveCtrlPort() int {
+	if c.CtrlPort == nil {
+		return vnt2DefaultCtrlPort
+	}
+	return *c.CtrlPort
+}
+
 type WireguardConfig struct {
 	NetworkName string `json:"network_name"`
 	ConfigFile  string `json:"config_file"`
@@ -211,19 +292,21 @@ const (
 var builtOtaPublicKey = ""
 
 var defaultConfig = &Config{
-	STUN:                 "stun:stun.l.google.com:19302",
-	TurnServers:          []TurnServer{},
-	ActiveExtension:      "",
-	KeyboardMacros:       []KeyboardMacro{},
-	DisplayRotation:      "180",
-	TimeZone:             "UTC-8",
-	KeyboardLayout:       "en_US",
-	DisplayMaxBrightness: 64,
-	DisplayDimAfterSec:   120,  // 2 minutes
-	DisplayOffAfterSec:   1800, // 30 minutes
-	TLSMode:              "",
-	ForceHpd:             false,
-	UsbEnhancedDetection: true,
+	STUN:                     "stun:stun.l.google.com:19302",
+	TurnServers:              []TurnServer{},
+	ActiveExtension:          "",
+	KeyboardMacros:           []KeyboardMacro{},
+	DisplayRotation:          "180",
+	TimeZone:                 "UTC-8",
+	KeyboardLayout:           "en_US",
+	KeyboardFormFactor:       "ANSI",
+	DisplayBrightnessPercent: 32,
+	DisplayDimAfterSec:       120,  // 2 minutes
+	DisplayOffAfterSec:       1800, // 30 minutes
+	TLSMode:                  "",
+	ForceHpd:                 false,
+	UsbEnhancedDetection:     true,
+	UsbEmulationEnabled:      true,
 	UsbConfig: &usbgadget.Config{
 		VendorId:     "0x1d6b", // The Linux Foundation
 		ProductId:    "0x0104", // Multifunction Composite Gadget
@@ -233,7 +316,11 @@ var defaultConfig = &Config{
 	},
 	UsbDevices: &usbgadget.Devices{
 		AbsoluteMouse: true,
-		RelativeMouse: true,
+		// Only one pointer/touch mode is registered at a time, so enabling both
+		// by default would silently drop one of them. Absolute mouse is the
+		// default KVM pointer, touch stays off until it is asked for.
+		RelativeMouse: false,
+		AbsoluteTouch: false,
 		Keyboard:      true,
 		MassStorage:   true,
 		Audio:         false, // At any given time, only one of Audio and Mtp can be set to true
@@ -246,13 +333,14 @@ var defaultConfig = &Config{
 	TailScaleAutoStart:   false,
 	TailScaleXEdge:       false,
 	FrpcAutoStart:        false,
+	NpcAutoStart:         false,
 	CloudflaredAutoStart: false,
 	IO0Status:            false,
 	IO1Status:            false,
 	AudioMode:            "disabled",
 	LEDGreenMode:         "network-rx",
 	LEDYellowMode:        "kernel-activity",
-	AutoMountImage:       &AutoMountImageConfig{Filename: "system_info.img", Source: "kvm"},
+	AutoMountImage:       &AutoMountImageConfig{Filename: systemInfoImageFilename, Source: "kvm"},
 	WireguardAutoStart:   false,
 	NpuAppEnabled:        false,
 	Firewall: &FirewallConfig{
@@ -263,6 +351,15 @@ var defaultConfig = &Config{
 		},
 		Rules:        []FirewallRule{},
 		PortForwards: []FirewallPortRule{},
+	},
+	KvmSwitch: &KvmSwitchConfig{
+		Enabled:         false,
+		SwitchIP:        "",
+		SwitchPort:      5000,
+		TotalPorts:      4,
+		PortNames:       map[int]string{1: "Server 1", 2: "Server 2", 3: "Server 3", 4: "Server 4"},
+		HotkeysEnabled:  true,
+		PollIntervalSec: 5,
 	},
 }
 
@@ -275,6 +372,80 @@ type ConfigMigrationFunc func(raw json.RawMessage) (json.RawMessage, error)
 
 var configMigrations = []ConfigMigrationFunc{
 	migrateLocalAuthMode,
+	migrateDisplayBrightnessPercent,
+	migrateLegacyTruncatedEdid,
+}
+
+// migrateLegacyTruncatedEdid replaces the legacy 128-byte default EDID (base
+// block only, while byte 126 still announced one extension block) with the full
+// 256-byte default. A custom EDID set by the user is left untouched.
+func migrateLegacyTruncatedEdid(raw json.RawMessage) (json.RawMessage, error) {
+	var rawMap map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &rawMap); err != nil {
+		return nil, fmt.Errorf("migrateLegacyTruncatedEdid: failed to parse config JSON: %w", err)
+	}
+
+	edidRaw, exists := rawMap["hdmi_edid_string"]
+	if !exists {
+		return json.Marshal(rawMap)
+	}
+
+	var edid string
+	if err := json.Unmarshal(edidRaw, &edid); err != nil {
+		return nil, fmt.Errorf("migrateLegacyTruncatedEdid: failed to parse hdmi_edid_string: %w", err)
+	}
+	if !strings.EqualFold(edid, legacyTruncatedEdidHex) {
+		return json.Marshal(rawMap)
+	}
+
+	encoded, err := json.Marshal(defaultEdidHex)
+	if err != nil {
+		return nil, fmt.Errorf("migrateLegacyTruncatedEdid: failed to encode default EDID: %w", err)
+	}
+	rawMap["hdmi_edid_string"] = encoded
+	return json.Marshal(rawMap)
+}
+
+// migrateDisplayBrightnessPercent replaces the legacy raw backlight level
+// (display_max_brightness, 0-200) with a percentage (display_brightness_percent),
+// so the web UI, the touchscreen slider and the config all share one unit.
+func migrateDisplayBrightnessPercent(raw json.RawMessage) (json.RawMessage, error) {
+	var rawMap map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &rawMap); err != nil {
+		return nil, fmt.Errorf("migrateDisplayBrightnessPercent: failed to parse config JSON: %w", err)
+	}
+
+	if _, exists := rawMap["display_brightness_percent"]; exists {
+		delete(rawMap, "display_max_brightness")
+		return json.Marshal(rawMap)
+	}
+
+	percent := defaultConfig.DisplayBrightnessPercent
+	if levelRaw, exists := rawMap["display_max_brightness"]; exists {
+		var level int
+		if err := json.Unmarshal(levelRaw, &level); err == nil {
+			percent = displayBacklightPercent(level)
+		}
+		delete(rawMap, "display_max_brightness")
+	}
+
+	// The darkest slider position is backlightMinPercent, a legacy "0" level
+	// would leave the panel dark with no way to bring it back from the UI.
+	if percent < backlightMinPercent {
+		percent = backlightMinPercent
+	}
+
+	percentRaw, err := json.Marshal(percent)
+	if err != nil {
+		return nil, fmt.Errorf("migrateDisplayBrightnessPercent: failed to marshal percent: %w", err)
+	}
+	rawMap["display_brightness_percent"] = percentRaw
+
+	result, err := json.Marshal(rawMap)
+	if err != nil {
+		return nil, fmt.Errorf("migrateDisplayBrightnessPercent: failed to marshal migrated config: %w", err)
+	}
+	return result, nil
 }
 
 func migrateLocalAuthMode(raw json.RawMessage) (json.RawMessage, error) {
@@ -322,19 +493,42 @@ func runMigrations(raw json.RawMessage) (json.RawMessage, bool, error) {
 }
 
 func writeRawConfig(path string, raw json.RawMessage) error {
-	file, err := os.Create(path)
-	if err != nil {
-		return fmt.Errorf("failed to create config file: %w", err)
-	}
-	defer file.Close()
-
 	var indented bytes.Buffer
 	if err := json.Indent(&indented, raw, "", "  "); err != nil {
 		return fmt.Errorf("failed to indent config JSON: %w", err)
 	}
+	indented.WriteByte('\n')
+
+	// Keep the last good config intact until the new credentials are fully written.
+	file, err := os.CreateTemp(filepath.Dir(path), ".kvm_config-*")
+	if err != nil {
+		return fmt.Errorf("failed to create config file: %w", err)
+	}
+	defer file.Close()
+	defer os.Remove(file.Name())
 
 	if _, err := indented.WriteTo(file); err != nil {
 		return fmt.Errorf("failed to write config file: %w", err)
+	}
+	if err := file.Sync(); err != nil {
+		return fmt.Errorf("failed to sync config file: %w", err)
+	}
+	if err := file.Close(); err != nil {
+		return fmt.Errorf("failed to close config file: %w", err)
+	}
+	if err := os.Rename(file.Name(), path); err != nil {
+		return fmt.Errorf("failed to replace config file: %w", err)
+	}
+
+	// Rename is the commit point; a later sync error must not roll memory back
+	// to credentials that no longer match the file.
+	dir, err := os.Open(filepath.Dir(path))
+	if err == nil {
+		err = dir.Sync()
+		dir.Close()
+	}
+	if err != nil {
+		logger.Warn().Err(err).Msg("failed to sync config directory")
 	}
 
 	return nil
@@ -397,8 +591,13 @@ func LoadConfig() {
 	}
 
 	if loadedConfig.UsbDevices == nil {
-		loadedConfig.UsbDevices = defaultConfig.UsbDevices
+		copied := *defaultConfig.UsbDevices
+		loadedConfig.UsbDevices = &copied
 	}
+	// Configs written before the pointer modes became exclusive carry every mode
+	// as enabled. Settle the choice once here so the value the UI reads back is
+	// the one the gadget actually registers.
+	usbgadget.NormalizeInputMode(loadedConfig.UsbDevices, &usbgadget.Devices{})
 
 	if loadedConfig.NetworkConfig == nil {
 		loadedConfig.NetworkConfig = defaultConfig.NetworkConfig
@@ -410,6 +609,12 @@ func LoadConfig() {
 
 	if loadedConfig.TurnServers == nil {
 		loadedConfig.TurnServers = []TurnServer{}
+	}
+
+	if loadedConfig.KvmSwitch == nil {
+		loadedConfig.KvmSwitch = defaultConfig.KvmSwitch
+	} else if loadedConfig.KvmSwitch.PortNames == nil {
+		loadedConfig.KvmSwitch.PortNames = defaultConfig.KvmSwitch.PortNames
 	}
 
 	config = &loadedConfig
@@ -494,18 +699,20 @@ func SaveConfig() error {
 	configLock.Lock()
 	defer configLock.Unlock()
 
+	return saveConfigLocked()
+}
+
+// saveConfigLocked lets authentication verify, persist and consume credentials
+// under the same configLock. The caller must hold configLock.
+func saveConfigLocked() error {
 	logger.Trace().Str("path", configPath).Msg("Saving config")
 
-	file, err := os.Create(configPath)
+	raw, err := json.Marshal(config)
 	if err != nil {
-		return fmt.Errorf("failed to create config file: %w", err)
-	}
-	defer file.Close()
-
-	encoder := json.NewEncoder(file)
-	encoder.SetIndent("", "  ")
-	if err := encoder.Encode(config); err != nil {
 		return fmt.Errorf("failed to encode config: %w", err)
+	}
+	if err := writeRawConfig(configPath, raw); err != nil {
+		return err
 	}
 
 	SyncConfigSD(false)
@@ -513,12 +720,16 @@ func SaveConfig() error {
 	return nil
 }
 
+// apiKeyPrefix marks MCP API keys so a leaked key is recognizable on sight.
+// Keys generated before this prefix existed stay valid as they are.
+const apiKeyPrefix = "lfk_mcp_"
+
 func generateAPIKey() (string, error) {
 	bytes := make([]byte, 32)
 	if _, err := rand.Read(bytes); err != nil {
 		return "", err
 	}
-	return hex.EncodeToString(bytes), nil
+	return apiKeyPrefix + hex.EncodeToString(bytes), nil
 }
 
 func ensureConfigLoaded() {
@@ -529,12 +740,16 @@ func ensureConfigLoaded() {
 
 var systemInfoWriteLock sync.Mutex
 
+// systemInfoImageFilename is the image auto-mounted by default. Kept in one place
+// because the auto-mount logic and the image writer must agree on the name.
+const systemInfoImageFilename = "system_info.img"
+
 func writeSystemInfoImg() error {
 	systemInfoWriteLock.Lock()
 	defer systemInfoWriteLock.Unlock()
 
-	imgPath := filepath.Join(imagesFolder, "system_info.img")
-	unverifiedimgPath := filepath.Join(imagesFolder, "system_info.img") + ".unverified"
+	imgPath := filepath.Join(imagesFolder, systemInfoImageFilename)
+	unverifiedimgPath := imgPath + ".unverified"
 	mountPoint := "/mnt/system_info"
 
 	run := func(cmd string, args ...string) error {

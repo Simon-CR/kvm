@@ -1,4 +1,4 @@
-import React, { useCallback } from "react";
+import React from "react";
 import { ExclamationTriangleIcon } from "@heroicons/react/24/solid";
 import { motion, AnimatePresence } from "framer-motion";
 import { LuPlay } from "react-icons/lu";
@@ -11,8 +11,8 @@ import HdmiCordSvg from "@assets/second/hdmi-cord.svg?react";
 import XinHaoSvg from "@assets/second/xinhao.svg?react";
 import { isMobile } from "react-device-detect";
 
-import notifications from "@/notifications";
-import { useJsonRpc } from "@/hooks/useJsonRpc";
+import { useUsbWakeup } from "@/hooks/useUsbWakeup";
+import { isKeyboardTapSuppressed } from "@/utils/keyboardTapGuard";
 import Card, { GridCard } from "@components/Card";
 import LoadingSpinner from "@components/LoadingSpinner";
 import { Button } from "@components/Button";
@@ -274,28 +274,18 @@ export function HDMIErrorOverlay({ show, hdmiState }: HDMIErrorOverlayProps) {
   const isNoSignal = hdmiState === "no_signal";
   const isOtherError = hdmiState === "no_lock" || hdmiState === "out_of_range";
   const { $at } = useReactAt();
-  const [send] = useJsonRpc();
+  const onSendUsbWakeupSignal = useUsbWakeup();
 
   const setVirtualKeyboardEnabled = useHidStore(state => state.setVirtualKeyboardEnabled);
   const isVirtualKeyboardEnabled = useHidStore(state => state.isVirtualKeyboardEnabled);
   const allowTapToOpenVirtualKeyboard = useHidStore(state => state.allowTapToOpenVirtualKeyboard);
 
   const handleClick = () => {
+    if (isKeyboardTapSuppressed()) return;
     if (isMobile && allowTapToOpenVirtualKeyboard && !isVirtualKeyboardEnabled) {
       setVirtualKeyboardEnabled(true);
     }
   };
-
-  const onSendUsbWakeupSignal = useCallback(() => {
-    send("sendUsbWakeupSignal", {}, resp => {
-      if ("error" in resp) {
-        notifications.error(
-          `Failed to send USB wakeup signal: ${resp.error.data || "Unknown error"}`,
-        );
-        return;
-      }
-    });
-  }, [send]);
 
   return (
     <>

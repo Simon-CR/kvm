@@ -4,9 +4,13 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"strings"
+	"sync"
+	"time"
 
 	"kvm/internal/logging"
+	"kvm/internal/usbgadget"
 
 	"github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"
@@ -17,20 +21,191 @@ import (
 
 type Session struct {
 	peerConnection *webrtc.PeerConnection
+	authSession    string
+	authRevoked    <-chan struct{}
 	VideoTrack     *webrtc.TrackLocalStaticSample
 	AudioTrack     *webrtc.TrackLocalStaticRTP
 	//AudioTrack               *webrtc.TrackLocalStaticSample
 	ControlChannel           *webrtc.DataChannel
 	RPCChannel               *webrtc.DataChannel
 	DiskChannel              *webrtc.DataChannel
+	HidChannel               *webrtc.DataChannel
 	shouldUmountVirtualMedia bool
+
+	// hidRPCAvailable is set once the client completes the HID RPC handshake.
+	hidRPCAvailable bool
+	hidQueue        []chan hidQueueMessage
+
+	// keysDownStateQueue carries device-truth keyboard state to the client.
+	keysDownStateQueue chan usbgadget.KeysDownState
+
+	// keep-alive jitter tracking (see handleHidRPCKeypressKeepAlive)
+	keepAliveJitterLock      sync.Mutex
+	lastKeepAliveArrivalTime time.Time
+	lastTimerResetTime       time.Time
+	keepAliveActive          bool
+
+	macroLock sync.Mutex
+	macroTask *hidMacroTask
+
+	done      chan struct{}
+	closeOnce sync.Once
+}
+
+// closeSignals releases the HID worker goroutines. Called on every terminal ICE
+// state so a closed session does not leak one goroutine per HID queue.
+func (s *Session) closeSignals() {
+	s.closeOnce.Do(func() {
+		close(s.done)
+		s.cancelHidMacro()
+	})
+}
+
+type hidMacroTask struct {
+	ctx    context.Context
+	cancel context.CancelFunc
+}
+
+// Register at admission so cancellation also reaches a macro still in the queue.
+func (s *Session) newHidMacro() *hidMacroTask {
+	s.macroLock.Lock()
+	defer s.macroLock.Unlock()
+	if s.macroTask != nil {
+		s.macroTask.cancel()
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	task := &hidMacroTask{ctx: ctx, cancel: cancel}
+	s.macroTask = task
+	if s.isClosed() {
+		cancel()
+	}
+	return task
+}
+
+func (s *Session) cancelHidMacro() {
+	s.macroLock.Lock()
+	defer s.macroLock.Unlock()
+	if s.macroTask != nil {
+		s.macroTask.cancel()
+	}
+}
+
+func (s *Session) finishHidMacro(task *hidMacroTask) {
+	task.cancel()
+	s.macroLock.Lock()
+	defer s.macroLock.Unlock()
+	if s.macroTask == task {
+		s.macroTask = nil
+	}
+}
+
+func (s *Session) isClosed() bool {
+	select {
+	case <-s.done:
+		return true
+	case <-s.authRevoked:
+		return true
+	default:
+		return false
+	}
+}
+
+const (
+	hidQueueCount = 4
+	hidQueueSize  = 256
+)
+
+// initHidQueues creates one ordered worker queue per HID traffic class (see
+// hidrpc.GetQueueIndex) and starts a worker goroutine for each.
+func (s *Session) initHidQueues() {
+	s.hidQueue = make([]chan hidQueueMessage, 0, hidQueueCount)
+	for i := 0; i < hidQueueCount; i++ {
+		s.hidQueue = append(s.hidQueue, make(chan hidQueueMessage, hidQueueSize))
+	}
+	for _, queue := range s.hidQueue {
+		go s.handleHidQueue(queue)
+	}
+
+	s.keysDownStateQueue = make(chan usbgadget.KeysDownState, hidQueueSize)
+	go s.handleKeysDownStateQueue()
+}
+
+// handleKeysDownStateQueue pushes keyboard state changes to the client. A single
+// worker keeps ordering and drops (instead of blocking) when the client is slow.
+func (s *Session) handleKeysDownStateQueue() {
+	for {
+		select {
+		case <-s.done:
+			return
+		case state := <-s.keysDownStateQueue:
+			s.reportHidRPCKeysDownState(state)
+		}
+	}
+}
+
+func (s *Session) enqueueKeysDownState(state usbgadget.KeysDownState) {
+	if s == nil || s.isClosed() || s.keysDownStateQueue == nil {
+		return
+	}
+
+	select {
+	case s.keysDownStateQueue <- state:
+	case <-s.done:
+	default:
+		// The client is not draining state updates; dropping the oldest keeps the
+		// queue bounded without stalling the USB HID write path.
+		select {
+		case <-s.keysDownStateQueue:
+		default:
+		}
+		select {
+		case s.keysDownStateQueue <- state:
+		default:
+		}
+	}
+}
+
+func (s *Session) handleHidQueue(queue <-chan hidQueueMessage) {
+	for {
+		select {
+		case <-s.done:
+			return
+		case msg := <-queue:
+			if s.isClosed() {
+				return
+			}
+			onHidMessage(msg, s)
+		}
+	}
+}
+
+func (s *Session) enqueueHidMessage(queueIndex int, msg hidQueueMessage) bool {
+	if s == nil || s.isClosed() {
+		return false
+	}
+	if queueIndex < 0 || queueIndex >= len(s.hidQueue) {
+		return false
+	}
+
+	queue := s.hidQueue[queueIndex]
+	if queue == nil {
+		return false
+	}
+
+	select {
+	case queue <- msg:
+		return true
+	case <-s.done:
+		return false
+	}
 }
 
 type SessionConfig struct {
-	ICEServers []string
-	LocalIP    string
-	ws         *websocket.Conn
-	Logger     *zerolog.Logger
+	ICEServers  []string
+	LocalIP     string
+	authSession string
+	ws          *websocket.Conn
+	Logger      *zerolog.Logger
 }
 
 const DefaultSTUN = "stun:stun.l.google.com:19302"
@@ -95,6 +270,13 @@ func (s *Session) ExchangeOffer(offerStr string) (string, error) {
 }
 
 func newSession(sessionConfig SessionConfig) (*Session, error) {
+	configLock.Lock()
+	revoked, authorized := localSessionRevocation(sessionConfig.authSession)
+	configLock.Unlock()
+	if !authorized {
+		return nil, errors.New("local authentication session expired")
+	}
+
 	webrtcSettingEngine := webrtc.SettingEngine{
 		LoggerFactory: logging.GetPionDefaultLoggerFactory(),
 	}
@@ -121,11 +303,30 @@ func newSession(sessionConfig SessionConfig) (*Session, error) {
 	if err != nil {
 		return nil, err
 	}
-	session := &Session{peerConnection: peerConnection}
+	session := &Session{
+		peerConnection: peerConnection,
+		authSession:    sessionConfig.authSession,
+		authRevoked:    revoked,
+		done:           make(chan struct{}),
+	}
+	session.initHidQueues()
 
 	peerConnection.OnDataChannel(func(d *webrtc.DataChannel) {
+		if session.isClosed() {
+			_ = d.Close()
+			return
+		}
 		scopedLogger.Info().Str("label", d.Label()).Uint16("id", *d.ID()).Msg("New DataChannel")
 		switch d.Label() {
+		case "hidrpc":
+			session.HidChannel = d
+			d.OnMessage(getOnHidMessageHandler(session, scopedLogger, "hidrpc"))
+			d.OnClose(session.cancelHidMacro)
+		// the two unreliable channels are inbound only; nothing is sent on them
+		case "hidrpc-unreliable-ordered":
+			d.OnMessage(getOnHidMessageHandler(session, scopedLogger, "hidrpc-unreliable-ordered"))
+		case "hidrpc-unreliable-nonordered":
+			d.OnMessage(getOnHidMessageHandler(session, scopedLogger, "hidrpc-unreliable-nonordered"))
 		case "rpc":
 			session.RPCChannel = d
 			d.OnMessage(func(msg webrtc.DataChannelMessage) {
@@ -138,6 +339,15 @@ func newSession(sessionConfig SessionConfig) (*Session, error) {
 			session.DiskChannel = d
 			d.OnMessage(onDiskMessage)
 		case "terminal":
+			// The KVM terminal is a root shell on the device. Developer mode is the
+			// gate, and it is checked here as well so a client that never asked the
+			// UI cannot open one behind its back. The serial channel below is the
+			// attached machine's console, not this device, so it stays open.
+			if !devModeEnabled() {
+				scopedLogger.Warn().Msg("Rejected terminal data channel: developer mode is disabled")
+				_ = d.Close()
+				break
+			}
 			handleTerminalChannel(d)
 		case "serial":
 			handleSerialChannel(d)
@@ -221,15 +431,17 @@ func newSession(sessionConfig SessionConfig) (*Session, error) {
 		//state changes on closing browser tab disconnected->failed, we need to manually close it
 		if connectionState == webrtc.ICEConnectionStateFailed {
 			scopedLogger.Debug().Msg("ICE Connection State is failed, closing peerConnection")
+			session.closeSignals()
 			_ = peerConnection.Close()
 		}
 		if connectionState == webrtc.ICEConnectionStateClosed {
 			scopedLogger.Debug().Msg("ICE Connection State is closed, unmounting virtual media")
+			session.closeSignals()
 			if session == currentSession {
 				currentSession = nil
 			}
 			if session.shouldUmountVirtualMedia {
-				err := rpcUnmountImage()
+				err := unmountImage(false)
 				scopedLogger.Warn().Err(err).Msg("unmount image failed on connection close")
 			}
 			if isConnected {
@@ -242,6 +454,27 @@ func newSession(sessionConfig SessionConfig) (*Session, error) {
 			}
 		}
 	})
+
+	select {
+	case <-revoked:
+		session.closeSignals()
+		_ = peerConnection.Close()
+		return nil, errors.New("local authentication session expired")
+	default:
+	}
+	go func() {
+		select {
+		case <-revoked:
+			scopedLogger.Info().Msg("Authentication session revoked, closing RTC connection")
+			session.closeSignals()
+			// The signaling connection retains the old token as well.
+			if sessionConfig.ws != nil {
+				_ = sessionConfig.ws.CloseNow()
+			}
+			_ = peerConnection.Close()
+		case <-session.done:
+		}
+	}()
 	return session, nil
 }
 
@@ -259,6 +492,17 @@ func onFirstSessionConnected() {
 }
 
 func onLastSessionDisconnected() {
-	_ = writeCtrlAction("stop_video")
+	// keep the native stream running when HTTP /video/stream subscribers are still watching
+	if videoBroadcaster.SubscriberCount() == 0 {
+		_ = writeCtrlAction("stop_video")
+	}
 	StopNtpAudioServer()
+
+	// Release keys still held when the last client goes away, and cancel pending
+	// auto-release timers first so a racing timer cannot reintroduce stale state
+	// after the clear.
+	if gadget != nil {
+		gadget.CancelAllAutoReleaseTimers()
+		_ = gadget.KeyboardReport(0, make([]uint8, 6))
+	}
 }

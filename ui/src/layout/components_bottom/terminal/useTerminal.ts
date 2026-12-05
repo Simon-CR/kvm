@@ -1,6 +1,7 @@
 import { useEffect } from "react";
 
-import { useRTCStore, useSettingsStore } from "@/hooks/stores";
+import { useJsonRpc } from "@/hooks/useJsonRpc";
+import { useRTCStore, useSerialStore, useSettingsStore } from "@/hooks/stores";
 
 class WebSocketDataChannel extends EventTarget {
   binaryType: BinaryType = "arraybuffer";
@@ -78,45 +79,109 @@ const buildWsUrl = (path: string) => {
 
 export const useTerminal = () => {
   const peerConnection = useRTCStore(state => state.peerConnection);
+  const serialConsole = useRTCStore(state => state.serialConsole);
+  const rpcDataChannel = useRTCStore(state => state.rpcDataChannel);
   const setSerialConsole = useRTCStore(state => state.setSerialConsole);
   const setKvmTerminal = useRTCStore(state => state.setKvmTerminal);
+  const setIsConnected = useSerialStore(state => state.setIsConnected);
   const forceHttp = useSettingsStore(state => state.forceHttp);
+  // The KVM terminal is a root shell, so the device only hands it out with
+  // developer mode on. The channel is therefore created lazily and dropped as
+  // soon as the mode goes off, which also covers the backend closing it.
+  const developerMode = useSettingsStore(state => state.developerMode);
+  const [send] = useJsonRpc();
+
+  // The backend owns the serial port state, so ask it whenever the serial
+  // channel comes up instead of guessing from the local UI state.
+  useEffect(() => {
+    if (!serialConsole) return;
+
+    const rpcReady = () => forceHttp || rpcDataChannel?.readyState === "open";
+
+    const syncSerialStatus = () => {
+      // The status query would be dropped silently while the RPC channel is
+      // still connecting, so wait for it.
+      if (!rpcReady()) return;
+
+      send("getSerialSettings", {}, resp => {
+        if ("error" in resp) return;
+        const settings = resp.result as { connected?: boolean };
+        setIsConnected(settings?.connected === true);
+      });
+    };
+
+    syncSerialStatus();
+    serialConsole.addEventListener("open", syncSerialStatus);
+    rpcDataChannel?.addEventListener("open", syncSerialStatus);
+
+    return () => {
+      serialConsole.removeEventListener("open", syncSerialStatus);
+      rpcDataChannel?.removeEventListener("open", syncSerialStatus);
+    };
+  }, [serialConsole, rpcDataChannel, forceHttp, send, setIsConnected]);
+
   useEffect(() => {
     let cleanup: (() => void) | null = null;
 
     if (forceHttp) {
-      const kvmTerminal = new WebSocketDataChannel("terminal", buildWsUrl("/terminal/ws"));
       const serialConsole = new WebSocketDataChannel("serial", buildWsUrl("/serial/ws"));
 
-      setKvmTerminal(kvmTerminal as unknown as RTCDataChannel);
       setSerialConsole(serialConsole as unknown as RTCDataChannel);
 
       cleanup = () => {
-        kvmTerminal.close();
         serialConsole.close();
-        setKvmTerminal(null);
         setSerialConsole(null);
       };
     } else if (peerConnection) {
-      const kvmTerminal = peerConnection.createDataChannel("terminal");
       const serialConsole = peerConnection.createDataChannel("serial");
 
-      setKvmTerminal(kvmTerminal);
       setSerialConsole(serialConsole);
 
       cleanup = () => {
-        kvmTerminal.close();
         serialConsole.close();
-        setKvmTerminal(null);
         setSerialConsole(null);
       };
     } else {
-      setKvmTerminal(null);
       setSerialConsole(null);
     }
 
     return () => {
       cleanup?.();
     };
-  }, [forceHttp, peerConnection, setKvmTerminal, setSerialConsole]);
+  }, [forceHttp, peerConnection, setSerialConsole]);
+
+  useEffect(() => {
+    let cleanup: (() => void) | null = null;
+
+    if (!developerMode) {
+      setKvmTerminal(null);
+      return;
+    }
+
+    if (forceHttp) {
+      const kvmTerminal = new WebSocketDataChannel("terminal", buildWsUrl("/terminal/ws"));
+
+      setKvmTerminal(kvmTerminal as unknown as RTCDataChannel);
+
+      cleanup = () => {
+        kvmTerminal.close();
+        setKvmTerminal(null);
+      };
+    } else if (peerConnection) {
+      const kvmTerminal = peerConnection.createDataChannel("terminal");
+
+      setKvmTerminal(kvmTerminal);
+
+      cleanup = () => {
+        kvmTerminal.close();
+        setKvmTerminal(null);
+      };
+    } else {
+      setKvmTerminal(null);
+    }
+
+    return () => {
+      cleanup?.();
+    };
+  }, [developerMode, forceHttp, peerConnection, setKvmTerminal]);
 };
