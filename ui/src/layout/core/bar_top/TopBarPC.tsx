@@ -20,6 +20,7 @@ import { useJsonRpc } from "@/hooks/useJsonRpc";
 import LogoLuckfox from "@assets/logo-luckfox.png";
 import MacroTopBar from "@/layout/components_side/Macros/MacroTopBar";
 import { BarsPinButton } from "@/layout/core/bar_autohide";
+import { KvmSwitchSelector } from "@/components/KvmSwitchSelector";
 import { dark_bg2_style } from "@/layout/theme_color";
 import { useTheme } from "@/layout/contexts/ThemeContext";
 
@@ -124,6 +125,8 @@ export default function TopBarPC({
             >
               {$at("Power")}
             </AntdButton>
+
+            <KvmSwitchSelector />
 
             <AntdButton
               type={"text"}

@@ -187,6 +187,8 @@ type Config struct {
 	TotpSecret        string   `json:"totp_secret"`
 	TotpLastStep      int64    `json:"totp_last_step"`
 	TotpRecoveryCodes []string `json:"totp_recovery_codes"`
+
+	KvmSwitch *KvmSwitchConfig `json:"kvm_switch,omitempty"`
 }
 
 // MobileVirtualMouseConfig is the persisted virtual mouse overlay layout.
@@ -204,6 +206,16 @@ type MobileVirtualMouseWidget struct {
 	Scale   float64 `json:"scale"`
 	Opacity float64 `json:"opacity"`
 	Enabled bool    `json:"enabled"`
+}
+
+type KvmSwitchConfig struct {
+	Enabled         bool           `json:"enabled"`
+	SwitchIP        string         `json:"switch_ip"`
+	SwitchPort      int            `json:"switch_port"`
+	TotalPorts      int            `json:"total_ports"`
+	PortNames       map[int]string `json:"port_names"`
+	HotkeysEnabled  bool           `json:"hotkeys_enabled"`
+	PollIntervalSec int            `json:"poll_interval_sec"`
 }
 
 type AutoMountImageConfig struct {
@@ -319,6 +331,15 @@ var defaultConfig = &Config{
 		},
 		Rules:        []firewall.FirewallRule{},
 		PortForwards: []firewall.FirewallPortRule{},
+	},
+	KvmSwitch: &KvmSwitchConfig{
+		Enabled:         false,
+		SwitchIP:        "",
+		SwitchPort:      5000,
+		TotalPorts:      4,
+		PortNames:       map[int]string{1: "Server 1", 2: "Server 2", 3: "Server 3", 4: "Server 4"},
+		HotkeysEnabled:  true,
+		PollIntervalSec: 5,
 	},
 }
 
@@ -587,6 +608,12 @@ func LoadConfig() error {
 
 	if loadedConfig.TurnServers == nil {
 		loadedConfig.TurnServers = []TurnServer{}
+	}
+
+	if loadedConfig.KvmSwitch == nil {
+		loadedConfig.KvmSwitch = defaultConfig.KvmSwitch
+	} else if loadedConfig.KvmSwitch.PortNames == nil {
+		loadedConfig.KvmSwitch.PortNames = defaultConfig.KvmSwitch.PortNames
 	}
 
 	// Load serial port settings from config

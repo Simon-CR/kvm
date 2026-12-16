@@ -12,6 +12,7 @@ import (
 	"kvm/internal/auth"
 	"kvm/internal/firewall"
 	"kvm/internal/hw"
+	"kvm/internal/kvmswitch"
 	"kvm/internal/logging"
 	"kvm/internal/mcp"
 	"kvm/internal/terminal"
@@ -250,6 +251,16 @@ func Main() {
 
 	// Initialize VPN
 	initVPN()
+
+	kvmswitch.InitSwitch()
+	if config.KvmSwitch != nil {
+		kvmswitch.GlobalSwitch.UpdateConfig(
+			config.KvmSwitch.Enabled,
+			config.KvmSwitch.SwitchIP,
+			config.KvmSwitch.SwitchPort,
+			config.KvmSwitch.PollIntervalSec,
+		)
+	}
 
 	// Bind against the interfaces after network setup, but before HTTP(S) can
 	// accept WebRTC offers.
