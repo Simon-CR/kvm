@@ -7,7 +7,7 @@ import (
 	"os"
 	"path"
 	"sync"
-	"time"
+	"sync/atomic"
 
 	"kvm/internal/logging"
 
@@ -18,6 +18,10 @@ import (
 type Devices struct {
 	AbsoluteMouse bool `json:"absolute_mouse"`
 	RelativeMouse bool `json:"relative_mouse"`
+	// AbsoluteTouch is the pen/touch HID. It used to ride along with
+	// AbsoluteMouse and is now a device of its own, because only one
+	// pointer-like device can be registered at a time.
+	AbsoluteTouch bool `json:"absolute_touch"`
 	Keyboard      bool `json:"keyboard"`
 	MassStorage   bool `json:"mass_storage"`
 	Mtp           bool `json:"mtp"`
@@ -39,7 +43,7 @@ type Config struct {
 
 var defaultUsbGadgetDevices = Devices{
 	AbsoluteMouse: true,
-	RelativeMouse: true,
+	RelativeMouse: false,
 	Keyboard:      true,
 	MassStorage:   true,
 }
@@ -51,17 +55,37 @@ type UsbGadget struct {
 	kvmGadgetPath string
 	configC1Path  string
 
+	// initErr keeps the reason Init failed. Callers that report success used to
+	// discard it, so a gadget that never reached the host was announced as rebuilt.
+	initErr error
+
 	configMap    map[string]gadgetConfigItem
 	customConfig Config
 
+	// emulationEnabled mirrors the persisted intent. Configfs writes still happen
+	// while emulation is off, but nothing may attach the gadget to the controller
+	// then: that is exactly what the user turned off.
+	emulationEnabled bool
+
 	configLock sync.Mutex
+
+	// hidLifecycle is held for reading by every HID access and exclusively by a
+	// rebind, so a controller reset never overlaps an in-flight HID write.
+	hidLifecycle sync.RWMutex
+	hidOpens     hidOpenTracker
 
 	keyboardHidFile *os.File
 	keyboardLock    sync.Mutex
 	absMouseHidFile *os.File
 	absMouseLock    sync.Mutex
+	absMouseX       int   // last absolute X reported to the host, HID logical units (0-32767)
+	absMouseY       int   // last absolute Y reported to the host, HID logical units (0-32767)
+	absMouseButtons uint8 // last button bitmask reported through the absolute mouse
 	relMouseHidFile *os.File
 	relMouseLock    sync.Mutex
+
+	penTouchHidFile *os.File
+	penTouchLock    sync.Mutex
 
 	keyboardState       KeyboardState
 	keyboardStateLock   sync.Mutex
@@ -74,7 +98,9 @@ type UsbGadget struct {
 
 	absMouseAccumulatedWheelY float64
 
-	lastUserInput time.Time
+	// lastUserInput is the time of the last HID report the gadget sent. It is
+	// written from every report goroutine and read by the jiggler.
+	lastUserInput atomic.Int64 // unix nanoseconds
 
 	tx     *UsbGadgetTransaction
 	txLock sync.Mutex
@@ -82,8 +108,10 @@ type UsbGadget struct {
 	onKeyboardStateChange *func(state KeyboardState)
 	onHidDeviceMissing    *func(device string, err error)
 
-	keysDownState       KeysDownState
-	autoReleaseTimers   []autoReleaseTimer
+	keysDownState        KeysDownState
+	onKeysDownChange     *func(state KeysDownState)
+	kbdAutoReleaseLock   sync.Mutex
+	kbdAutoReleaseTimers map[byte]*kbdAutoReleaseTimer
 
 	log *zerolog.Logger
 
@@ -99,12 +127,12 @@ const umtprdPath = "/usr/sbin/umtprd"
 
 var defaultLogger = logging.GetSubsystemLogger("usbgadget")
 
-// NewUsbGadget creates a new UsbGadget.
-func NewUsbGadget(name string, enabledDevices *Devices, config *Config, logger *zerolog.Logger) *UsbGadget {
-	return newUsbGadget(name, defaultGadgetConfig, enabledDevices, config, logger)
+// NewUsbGadget initializes the configuration with the user's attachment intent.
+func NewUsbGadget(name string, enabledDevices *Devices, config *Config, emulationEnabled bool, logger *zerolog.Logger) *UsbGadget {
+	return newUsbGadget(name, defaultGadgetConfig, enabledDevices, config, emulationEnabled, logger)
 }
 
-func newUsbGadget(name string, configMap map[string]gadgetConfigItem, enabledDevices *Devices, config *Config, logger *zerolog.Logger) *UsbGadget {
+func newUsbGadget(name string, configMap map[string]gadgetConfigItem, enabledDevices *Devices, config *Config, emulationEnabled bool, logger *zerolog.Logger) *UsbGadget {
 	if logger == nil {
 		logger = defaultLogger
 	}
@@ -125,37 +153,57 @@ func newUsbGadget(name string, configMap map[string]gadgetConfigItem, enabledDev
 		configC1Path:        path.Join(gadgetPath, name, "configs/c.1"),
 		configMap:           configMap,
 		customConfig:        *config,
+		emulationEnabled:    emulationEnabled,
 		configLock:          sync.Mutex{},
 		keyboardLock:        sync.Mutex{},
 		absMouseLock:        sync.Mutex{},
 		relMouseLock:        sync.Mutex{},
+		penTouchLock:        sync.Mutex{},
 		txLock:              sync.Mutex{},
 		keyboardStateCtx:    keyboardCtx,
 		keyboardStateCancel: keyboardCancel,
 		keyboardState:       KeyboardState{},
 		enabledDevices:      *enabledDevices,
-		lastUserInput:       time.Now(),
 		log:                 logger,
 
 		strictMode: config.strictMode,
 
 		logSuppressionCounter: make(map[string]int),
+		kbdAutoReleaseTimers:  make(map[byte]*kbdAutoReleaseTimer),
 
 		absMouseAccumulatedWheelY: 0,
 	}
 	if err := g.Init(); err != nil {
+		g.initErr = err
 		logger.Error().Err(err).Msg("failed to init USB gadget (will retry later)")
 	}
 
 	return g
 }
 
+// InitError reports why the gadget could not be built, or nil when it was built.
+func (u *UsbGadget) InitError() error {
+	return u.initErr
+}
+
+func (u *UsbGadget) EmulationEnabled() bool {
+	u.configLock.Lock()
+	defer u.configLock.Unlock()
+	return u.emulationEnabled
+}
+
+// HasKeyboard reports whether the keyboard HID function is part of the current
+// gadget configuration. Recovery paths use it to avoid probing a function that
+// was intentionally disabled, which would report a false failure.
+func (u *UsbGadget) HasKeyboard() bool {
+	u.configLock.Lock()
+	defer u.configLock.Unlock()
+	return u.enabledDevices.Keyboard
+}
+
 // ResetHIDFiles closes all open HID gadget file descriptors.
 // After a UDC rebind, previously open /dev/hidg* handles may point to a stale
 // transport endpoint and must be reopened before use.
-//
-// Backported from upstream jetkvm/kvm commit 15dc380 ("fix: auto-recover USB
-// gadget when host power-cycles (#1297)").
 func (u *UsbGadget) ResetHIDFiles() {
 	u.keyboardLock.Lock()
 	u.closeKeyboardHidFileLocked()
@@ -174,6 +222,13 @@ func (u *UsbGadget) ResetHIDFiles() {
 		u.relMouseHidFile = nil
 	}
 	u.relMouseLock.Unlock()
+
+	u.penTouchLock.Lock()
+	if u.penTouchHidFile != nil {
+		u.penTouchHidFile.Close()
+		u.penTouchHidFile = nil
+	}
+	u.penTouchLock.Unlock()
 
 	u.log.Info().Msg("all HID file descriptors reset")
 }

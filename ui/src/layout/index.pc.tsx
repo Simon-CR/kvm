@@ -28,8 +28,13 @@ import {
   useVideoStore,
   VideoState,
   useSettingsStore,
+  BacklightSettings,
  useVpnStore } from "@/hooks/stores";
+import { getDeviceStatusGeneration, handleDeviceStatusEvent, useDeviceStatusSync } from "@/hooks/useDeviceStatusSync";
+import { useRemoteTunnels } from "@/hooks/useRemoteTunnels";
+import { registerVideoReconnect } from "@/hooks/videoSession";
 import { JsonRpcRequest, useJsonRpc, resetHttpSessionId } from "@/hooks/useJsonRpc";
+import { doRpcHidHandshake } from "@/hooks/useHidRpc";
 import { DEVICE_API } from "@/ui.config";
 import api from "@/api";
 import Modal from "@components/Modal";
@@ -40,7 +45,6 @@ import {
   PeerConnectionDisconnectedOverlay,
 } from "@components/VideoOverlay";
 import { FeatureFlagProvider } from "@/providers/FeatureFlagProvider";
-import notifications from "@/notifications";
 import BarTop from "@/layout/core/bar_top/index";
 import BottomBar from "@/layout/core/bar_bottom/index";
 import { DeviceStatus } from "@routes/login_page/index";
@@ -48,13 +52,14 @@ import { LocalVersionInfo } from "@/layout/components_setting/version/VersionCon
 import Desktop from "@/layout/core/desktop/index";
 import {  dark_bg_style_fun } from "@/layout/theme_color";
 import SidebarContainer from "@/layout/core/bar_side";
+import { BarsHotZones, useBarsAutoHide } from "@/layout/core/bar_autohide";
 import { useTheme } from "@/layout/contexts/ThemeContext";
 
 
-import enJSON from '../locales/en.json';
-import zhJSON from '../locales/zh.json';
+import { useApplyLanguage, useDeviceLanguageBootstrap } from "@/hooks/useLanguagePacks";
 interface LocalLoaderResp {
   authMode: "password" | "noPassword" | null;
+  totpEnabled?: boolean;
 }
 
 interface CloudLoaderResp {
@@ -69,6 +74,7 @@ export type AuthMode = "password" | "noPassword" | null;
 export interface LocalDevice {
   authMode: AuthMode;
   deviceId: string;
+  totpEnabled?: boolean;
 }
 
 interface TailScaleResponse {
@@ -95,7 +101,7 @@ const deviceLoader = async () => {
   if (deviceRes.status === 401) return redirect("/login-local");
   if (deviceRes.ok) {
     const device = (await deviceRes.json()) as LocalDevice;
-    return { authMode: device.authMode };
+    return { authMode: device.authMode, totpEnabled: Boolean(device.totpEnabled) };
   }
 
   throw new Error("Error fetching device");
@@ -118,6 +124,12 @@ export default function PCHome() {
   const setPeerConnection = useRTCStore(state => state.setPeerConnection);
   const setDiskChannel = useRTCStore(state => state.setDiskChannel);
   const setRpcDataChannel = useRTCStore(state => state.setRpcDataChannel);
+  const setRpcHidChannel = useRTCStore(state => state.setRpcHidChannel);
+  const setRpcHidUnreliableChannel = useRTCStore(state => state.setRpcHidUnreliableChannel);
+  const setRpcHidUnreliableNonOrderedChannel = useRTCStore(
+    state => state.setRpcHidUnreliableNonOrderedChannel,
+  );
+  const setRpcHidProtocolVersion = useRTCStore(state => state.setRpcHidProtocolVersion);
   const setTransceiver = useRTCStore(state => state.setTransceiver);
   const setAudioTransceiver = useRTCStore(state => state.setAudioTransceiver);
   const location = useLocation();
@@ -127,6 +139,7 @@ export default function PCHome() {
   const [connectionFailed, setConnectionFailed] = useState(false);
 
   const forceHttp = useSettingsStore(state => state.forceHttp);
+  const keyboardLedSync = useSettingsStore(state => state.keyboardLedSync);
 
 
   const { setOtaState } = useUpdateStore();
@@ -136,10 +149,83 @@ export default function PCHome() {
   };
 
   const [loadingMessage, setLoadingMessage] = useState("Connecting to device...");
+
+  // The loading text is driven by a monotonic stage so that a late event from an
+  // earlier step cannot walk the overlay back. Without this the UI used to freeze on
+  // "ICE Gathering completed" even though the connection had already failed.
+  const loadingStage = useRef(0);
+  const setLoadingStage = useCallback((stage: number, message: string) => {
+    if (stage < loadingStage.current) return;
+    loadingStage.current = stage;
+    setLoadingMessage(message);
+  }, []);
+
+  // True while the signaling socket is open. An offer can only reach the device over
+  // that socket, so a peer connection created without it would gather ICE and then
+  // wait forever for an answer that was never sent.
+  const signalingReady = useRef(false);
+  // Only the newest attempt may drive the UI or apply a remote answer.
+  const peerConnectionAttempt = useRef(0);
+  // The live peer connection. Superseded attempts are detached and closed explicitly,
+  // so their callbacks cannot overwrite the state of the current attempt.
+  const activePeerConnection = useRef<RTCPeerConnection | null>(null);
+  // Watchdog for "the device never answers": the overlay must never spin forever.
+  const connectWatchdog = useRef<number | null>(null);
+
+  const clearConnectWatchdog = useCallback(() => {
+    if (connectWatchdog.current !== null) {
+      window.clearTimeout(connectWatchdog.current);
+      connectWatchdog.current = null;
+    }
+  }, []);
+
+  const discardPeerConnection = useCallback(() => {
+    const stale = activePeerConnection.current;
+    activePeerConnection.current = null;
+    if (!stale) return;
+    stale.onconnectionstatechange = null;
+    stale.onnegotiationneeded = null;
+    stale.onicecandidate = null;
+    stale.onicegatheringstatechange = null;
+    stale.ontrack = null;
+    try {
+      stale.close();
+    } catch (e) {
+      console.error("[peerConnection] Failed to close the old peer connection", e);
+    }
+  }, []);
+
+  // Local sessions are kept in device memory only, so a reboot logs every client out
+  // and the signaling socket handshake is refused with 401. A browser cannot read the
+  // status of a failed WebSocket handshake, so probe the session over HTTP and go back
+  // to the login page when it is gone. The full page load also tears down all stale
+  // WebRTC/socket state.
+  const authProbeInFlight = useRef(false);
+  const lastAuthProbeAt = useRef(0);
+  const redirectToLoginIfSessionExpired = useCallback(async () => {
+    if (authProbeInFlight.current) return;
+    if (Date.now() - lastAuthProbeAt.current < 2000) return;
+    authProbeInFlight.current = true;
+    lastAuthProbeAt.current = Date.now();
+    try {
+      const res = await api.GET(`${DEVICE_API}/device`);
+      if (res.status === 401) {
+        console.warn("[auth] Local session expired, redirecting to the login page");
+        window.location.replace("/login-local");
+      }
+    } catch (e) {
+      // Device still unreachable: keep retrying instead of bouncing to the login page.
+      console.log("[auth] Session probe failed, device not reachable yet", e);
+    } finally {
+      authProbeInFlight.current = false;
+    }
+  }, []);
+
   const cleanupAndStopReconnecting = useCallback(
     function cleanupAndStopReconnecting() {
       console.log("Closing peer connection");
 
+      clearConnectWatchdog();
       setConnectionFailed(true);
       if (peerConnection) {
         setPeerConnectionState(peerConnection.connectionState);
@@ -149,7 +235,7 @@ export default function PCHome() {
       peerConnection?.close();
       signalingAttempts.current = 0;
     },
-    [peerConnection, setPeerConnectionState],
+    [clearConnectWatchdog, peerConnection, setPeerConnectionState],
   );
 
   // We need to track connectionFailed in a ref to avoid stale closure issues
@@ -177,12 +263,19 @@ export default function PCHome() {
         return;
       }
 
-      setLoadingMessage("Setting remote description");
+      // An answer for a connection that has already been replaced is useless and must
+      // not drive the overlay of the current attempt.
+      if (activePeerConnection.current !== pc) {
+        console.log("[setRemoteSessionDescription] Ignoring answer for a stale connection");
+        return;
+      }
+
+      setLoadingStage(5, "Setting remote description");
 
       try {
         await pc.setRemoteDescription(new RTCSessionDescription(remoteDescription));
         console.log("[setRemoteSessionDescription] Remote description set successfully");
-        setLoadingMessage("Establishing secure connection...");
+        setLoadingStage(6, "Establishing secure connection...");
       } catch (error) {
         console.error(
           "[setRemoteSessionDescription] Failed to set remote description:",
@@ -195,13 +288,19 @@ export default function PCHome() {
       // Replace the interval-based check with a more reliable approach
       let attempts = 0;
       const checkInterval = setInterval(() => {
+        // A newer attempt has taken over (signaling reconnect or "Try again" click).
+        if (activePeerConnection.current !== pc) {
+          clearInterval(checkInterval);
+          return;
+        }
         attempts++;
 
         // When vivaldi has disabled "Broadcast IP for Best WebRTC Performance", this never connects
         if (pc.sctp?.state === "connected") {
           console.log("[setRemoteSessionDescription] Remote description set");
           clearInterval(checkInterval);
-          setLoadingMessage("Connection established");
+          clearConnectWatchdog();
+          setLoadingStage(7, "Connection established");
         } else if (attempts >= 10) {
           console.log(
             "[setRemoteSessionDescription] Failed to establish connection after 10 attempts",
@@ -220,7 +319,7 @@ export default function PCHome() {
         }
       }, 1000);
     },
-    [cleanupAndStopReconnecting],
+    [cleanupAndStopReconnecting, clearConnectWatchdog, setLoadingStage],
   );
 
   const ignoreOffer = useRef(false);
@@ -240,6 +339,8 @@ export default function PCHome() {
       onReconnectStop: () => {
         console.log("Reconnect stopped");
         cleanupAndStopReconnecting();
+        // The device may be back while the session it restarted from is gone.
+        void redirectToLoginIfSessionExpired();
       },
 
       shouldReconnect(event) {
@@ -251,6 +352,9 @@ export default function PCHome() {
       onClose(event) {
         console.log("[Websocket] onClose", event);
         // We don't want to close everything down, we wait for the reconnect to stop instead
+        signalingReady.current = false;
+        // A 401 handshake rejection looks like a plain close here, so ask over HTTP.
+        void redirectToLoginIfSessionExpired();
       },
 
       onError(event) {
@@ -259,6 +363,7 @@ export default function PCHome() {
       },
       onOpen() {
         console.log("[Websocket] onOpen");
+        signalingReady.current = true;
       },
 
       onMessage: message => {
@@ -344,9 +449,16 @@ export default function PCHome() {
     (type: string, data: unknown) => {
       // Second argument tells the library not to queue the message, and send it once the connection is established again.
       // We have event handlers that handle the connection set up, so we don't need to queue the message.
+      // Dropping the signal silently used to leave the UI waiting for an answer that was never sent.
+      const socket = getWebSocket();
+      if (!socket || socket.readyState !== WebSocket.OPEN) {
+        console.warn(`[Websocket] Dropping "${type}" signal, signaling channel is not open`);
+        return false;
+      }
       sendMessage(JSON.stringify({ type, data }), false);
+      return true;
     },
-    [sendMessage],
+    [getWebSocket, sendMessage],
   );
 
   const setupPeerConnection = useCallback(async () => {
@@ -355,14 +467,37 @@ export default function PCHome() {
       return;
     }
 
+    const attempt = ++peerConnectionAttempt.current;
+
+    // An offer can only reach the device over the signaling socket. Without it a new
+    // peer connection would just gather candidates and then sit on "ICE Gathering
+    // completed" forever, so wait for the socket instead: every newly opened socket
+    // answers with `device-metadata`, which calls this function again.
+    if (!isLegacySignalingEnabled.current && !signalingReady.current) {
+      console.log("[setupPeerConnection] Signaling channel is closed, waiting for it");
+      clearConnectWatchdog();
+      discardPeerConnection();
+      setPeerConnection(null);
+      setConnectionFailed(false);
+      setPeerConnectionState("connecting");
+      loadingStage.current = 0;
+      setLoadingStage(1, "Waiting for the device to reconnect...");
+      return;
+    }
+
     console.log("[setupPeerConnection] Setting up peer connection");
+    // Never let two peer connections exist at the same time: the stale one would keep
+    // overwriting the loading message and swallow the answer of the current attempt.
+    discardPeerConnection();
+    setPeerConnection(null);
     setConnectionFailed(false);
-    setLoadingMessage("Connecting to device...");
+    loadingStage.current = 0;
+    setLoadingStage(0, "Connecting to device...");
 
     let pc: RTCPeerConnection;
     try {
       console.log("[setupPeerConnection] Creating peer connection");
-      setLoadingMessage("Creating peer connection...");
+      setLoadingStage(1, "Creating peer connection...");
       let fetchedIceServers: RTCIceServer[] = [];
       if (!iceConfig?.iceServers) {
         try {
@@ -387,7 +522,7 @@ export default function PCHome() {
 
       setPeerConnectionState(pc.connectionState);
       console.log("[setupPeerConnection] Peer connection created", pc);
-      setLoadingMessage("Setting up connection to device...");
+      setLoadingStage(2, "Setting up connection to device...");
     } catch (e) {
       console.error(`[setupPeerConnection] Error creating peer connection: ${e}`);
       setTimeout(() => {
@@ -396,9 +531,37 @@ export default function PCHome() {
       return;
     }
 
+    // A newer attempt started while we were awaiting the ICE servers: drop this one
+    // instead of registering it, otherwise it would silently take over the UI and
+    // strand the newer attempt without a watchdog.
+    if (peerConnectionAttempt.current !== attempt) {
+      console.log("[setupPeerConnection] Superseded by a newer attempt, discarding");
+      try {
+        pc.close();
+      } catch (e) {
+        console.error("[setupPeerConnection] Failed to close the abandoned connection", e);
+      }
+      return;
+    }
+
+    activePeerConnection.current = pc;
+
+    // Never leave the overlay spinning: if the device does not answer in time, fall
+    // back to the explicit "Connection Error" state where the user can click retry.
+    clearConnectWatchdog();
+    connectWatchdog.current = window.setTimeout(() => {
+      if (activePeerConnection.current !== pc) return;
+      if (pc.connectionState === "connected") return;
+      console.warn("[setupPeerConnection] Timed out waiting for the device, giving up");
+      cleanupAndStopReconnecting();
+    }, 20000);
+
     // Set up event listeners and data channels
     pc.onconnectionstatechange = () => {
+      // A newer attempt owns the UI now.
+      if (peerConnectionAttempt.current !== attempt) return;
       console.log("[setupPeerConnection] Connection state changed", pc.connectionState);
+      if (pc.connectionState === "connected") clearConnectWatchdog();
       setPeerConnectionState(pc.connectionState);
     };
 
@@ -409,6 +572,8 @@ export default function PCHome() {
 
         const offer = await pc.createOffer();
         await pc.setLocalDescription(offer);
+        // Another attempt took over while we were awaiting, do not publish this offer.
+        if (peerConnectionAttempt.current !== attempt) return;
         const sd = btoa(JSON.stringify(pc.localDescription));
         const isNewSignalingEnabled = isLegacySignalingEnabled.current === false;
         if (isNewSignalingEnabled) {
@@ -430,18 +595,19 @@ export default function PCHome() {
     pc.onicecandidate = async ({ candidate }) => {
       if (!candidate) return;
       if (candidate.candidate === "") return;
+      if (activePeerConnection.current !== pc) return;
       sendWebRTCSignal("new-ice-candidate", candidate);
     };
 
     pc.onicegatheringstatechange = event => {
       const pc = event.currentTarget as RTCPeerConnection;
+      if (activePeerConnection.current !== pc) return;
       if (pc.iceGatheringState === "complete") {
         console.log("ICE Gathering completed");
-        setLoadingMessage("ICE Gathering completed");
-
+        setLoadingStage(4, "ICE Gathering completed");
       } else if (pc.iceGatheringState === "gathering") {
         console.log("ICE Gathering Started");
-        setLoadingMessage("Gathering ICE candidates...");
+        setLoadingStage(3, "Gathering ICE candidates...");
       }
     };
 
@@ -457,6 +623,37 @@ export default function PCHome() {
       setRpcDataChannel(rpcDataChannel);
     };
 
+    // Binary HID RPC channels. The ordered channel carries key and macro
+    // reports; the unreliable ones carry pointer motion, where a dropped
+    // sample is better than a stale one delivered late.
+    const rpcHidChannel = pc.createDataChannel("hidrpc");
+    rpcHidChannel.binaryType = "arraybuffer";
+    rpcHidChannel.onopen = () => {
+      setRpcHidChannel(rpcHidChannel);
+    };
+    doRpcHidHandshake(rpcHidChannel, setRpcHidProtocolVersion);
+
+    const rpcHidUnreliableChannel = pc.createDataChannel("hidrpc-unreliable-ordered", {
+      ordered: true,
+      maxRetransmits: 0,
+    });
+    rpcHidUnreliableChannel.binaryType = "arraybuffer";
+    rpcHidUnreliableChannel.onopen = () => {
+      setRpcHidUnreliableChannel(rpcHidUnreliableChannel);
+    };
+
+    const rpcHidUnreliableNonOrderedChannel = pc.createDataChannel(
+      "hidrpc-unreliable-nonordered",
+      {
+        ordered: false,
+        maxRetransmits: 0,
+      },
+    );
+    rpcHidUnreliableNonOrderedChannel.binaryType = "arraybuffer";
+    rpcHidUnreliableNonOrderedChannel.onopen = () => {
+      setRpcHidUnreliableNonOrderedChannel(rpcHidUnreliableNonOrderedChannel);
+    };
+
     const diskDataChannel = pc.createDataChannel("disk");
     diskDataChannel.onopen = () => {
       setDiskChannel(diskDataChannel);
@@ -466,6 +663,9 @@ export default function PCHome() {
   }, [
     forceHttp,
     cleanupAndStopReconnecting,
+    clearConnectWatchdog,
+    discardPeerConnection,
+    setLoadingStage,
     iceConfig?.iceServers,
     sendWebRTCSignal,
     setDiskChannel,
@@ -473,9 +673,20 @@ export default function PCHome() {
     setPeerConnection,
     setPeerConnectionState,
     setRpcDataChannel,
+    setRpcHidChannel,
+    setRpcHidUnreliableChannel,
+    setRpcHidUnreliableNonOrderedChannel,
+    setRpcHidProtocolVersion,
     setTransceiver,
     setAudioTransceiver,
   ]);
+
+  // The HDMI status panel lives in the bottom bar, a sibling tree, so it
+  // restarts the video session through this registry instead of a prop chain.
+  useEffect(() => {
+    registerVideoReconnect(setupPeerConnection);
+    return () => registerVideoReconnect(null);
+  }, [setupPeerConnection]);
 
   useEffect(() => {
     if (peerConnectionState === "failed") {
@@ -491,9 +702,10 @@ export default function PCHome() {
 
   useEffect(() => {
     return () => {
+      clearConnectWatchdog();
       peerConnection?.close();
     };
-  }, [peerConnection]);
+  }, [peerConnection, clearConnectWatchdog]);
 
   // For some reason, we have to have this unmount separate from the cleanup effect above
   useEffect(() => {
@@ -535,11 +747,8 @@ export default function PCHome() {
 
   const setNetworkState = useNetworkStateStore(state => state.setNetworkState);
 
-  const setUsbState = useHidStore(state => state.setUsbState);
-  const setHdmiState = useVideoStore(state => state.setHdmiState);
-
-  const keyboardLedState = useHidStore(state => state.keyboardLedState);
   const setKeyboardLedState = useHidStore(state => state.setKeyboardLedState);
+  const setKeysDownState = useHidStore(state => state.setKeysDownState);
 
   const setKeyboardLedStateSyncAvailable = useHidStore(state => state.setKeyboardLedStateSyncAvailable);
 
@@ -547,7 +756,7 @@ export default function PCHome() {
   const [sessionInvalidated, setSessionInvalidated] = useState(false);
   const { navigateTo } = useDeviceUiNavigation();
 
-  function onJsonRpcRequest(resp: JsonRpcRequest) {
+  const onJsonRpcRequest = useCallback((resp: JsonRpcRequest) => {
     if (resp.method === "otherSessionConnected") {
       navigateTo("/other-session");
     }
@@ -558,17 +767,30 @@ export default function PCHome() {
       return;
     }
 
-    if (resp.method === "usbState") {
-      setUsbState(resp.params as unknown as HidState["usbState"]);
-    }
-
-    if (resp.method === "videoInputState") {
-      setHdmiState(resp.params as Parameters<VideoState["setHdmiState"]>[0]);
-    }
+    if (handleDeviceStatusEvent(resp)) return;
 
     if (resp.method === "networkState") {
       console.log("Setting network state", resp.params);
       setNetworkState(resp.params as NetworkState);
+    }
+
+    if (resp.method === "backlightChanged") {
+      // The touchscreen slider changed the brightness; mirror it here so an open
+      // settings page does not show a stale value.
+      useSettingsStore
+        .getState()
+        .setBacklightSettings({
+          ...useSettingsStore.getState().backlightSettings,
+          max_brightness: (resp.params as Pick<BacklightSettings, "max_brightness">)
+            .max_brightness,
+        });
+    }
+
+    if (resp.method === "displayState") {
+      // The panel was switched on/off, possibly by the touchscreen.
+      useSettingsStore
+        .getState()
+        .setDisplayOn((resp.params as { on: boolean }).on);
     }
 
     if (resp.method === "keyboardLedState") {
@@ -576,6 +798,11 @@ export default function PCHome() {
       console.log("Setting keyboard led state", ledState);
       setKeyboardLedState(ledState);
       setKeyboardLedStateSyncAvailable(true);
+    }
+
+    if (resp.method === "keysDownState") {
+      // Device-truth key state: the source for per-side modifier highlighting.
+      setKeysDownState(resp.params as { modifier: number; keys: number[] });
     }
 
     if (resp.method === "otaState") {
@@ -586,15 +813,32 @@ export default function PCHome() {
         setHasUpdated(true);
       }
     }
-  }
+  }, [
+    navigateTo,
+    setSessionInvalidated,
+    setNetworkState,
+    setKeyboardLedState,
+    setKeyboardLedStateSyncAvailable,
+    setKeysDownState,
+    setOtaState,
+    setHasUpdated,
+  ]);
 
   const rpcDataChannel = useRTCStore(state => state.rpcDataChannel);
   const [send] = useJsonRpc(onJsonRpcRequest);
+  useDeviceStatusSync(send, !sessionInvalidated);
+  useRemoteTunnels(!sessionInvalidated);
 
   const updateVpnStates = useCallback(() => {
+    if (sessionInvalidated || (!forceHttp && rpcDataChannel?.readyState !== "open")) return;
+    const generation = getDeviceStatusGeneration();
     // TailScaleState
     send("getTailScaleSettings", {}, resp => {
-      if ("error" in resp) return;
+      if (generation !== getDeviceStatusGeneration()) return;
+      if ("error" in resp) {
+        setTailScaleConnectionState("disconnected");
+        return;
+      }
       const result = resp.result as TailScaleResponse;
       const validState = ["closed", "connecting", "connected", "disconnected", "logined"].includes(result.state)
         ? result.state as "closed" | "connecting" | "connected" | "disconnected" | "logined"
@@ -607,9 +851,12 @@ export default function PCHome() {
     });
 
     // ZeroTier
-    if (zeroTierConnectionState !== "connecting" && zeroTierConnectionState !== "closed") {
-      send("getZeroTierSettings", {}, resp => {
-        if ("error" in resp) return;
+    send("getZeroTierSettings", {}, resp => {
+        if (generation !== getDeviceStatusGeneration()) return;
+        if ("error" in resp) {
+          setZeroTierConnectionState("disconnected");
+          return;
+        }
         const result = resp.result as ZeroTierResponse;
         const validState = ["closed", "connecting", "connected", "disconnected", "logined"].includes(result.state)
           ? result.state as "closed" | "connecting" | "connected" | "disconnected" | "logined"
@@ -617,8 +864,7 @@ export default function PCHome() {
         setZeroTierConnectionState(validState);
         setZeroTierNetworkID(result.networkID);
         setZeroTierIP(result.ip);
-      });
-    }
+    });
   }, [
     send,
     setTailScaleConnectionState,
@@ -628,65 +874,74 @@ export default function PCHome() {
     setZeroTierConnectionState,
     setZeroTierIP,
     setZeroTierNetworkID,
-    zeroTierConnectionState,
+    forceHttp,
+    rpcDataChannel,
+    sessionInvalidated,
   ]);
 
   useEffect(() => {
     updateVpnStates();
-  }, [updateVpnStates]);
+    rpcDataChannel?.addEventListener("open", updateVpnStates);
+    return () => rpcDataChannel?.removeEventListener("open", updateVpnStates);
+  }, [rpcDataChannel, updateVpnStates]);
   useInterval(updateVpnStates, 5000);
-
-  const updateUsbState = useCallback(() => {
-    send("getUSBState", {}, resp => {
-      if ("error" in resp) return;
-      setUsbState(resp.result as HidState["usbState"]);
-    });
-  }, [send, setUsbState]);
-
-  const updateVideoState = useCallback(() => {
-    send("getVideoState", {}, resp => {
-      if ("error" in resp) return;
-      setHdmiState(resp.result as Parameters<VideoState["setHdmiState"]>[0]);
-    });
-  }, [send, setHdmiState]);
-
-  useEffect(() => {
-    if (rpcDataChannel?.readyState !== "open") return;
-    updateVideoState();
-    updateVpnStates();
-  }, [rpcDataChannel?.readyState, updateVideoState]);
-
-  useEffect(() => {
-    if (!forceHttp) return;
-    updateVideoState();
-    updateUsbState();
-  }, [forceHttp, updateUsbState, updateVideoState]);
-
-  useInterval(() => {
-    updateVideoState();
-    updateUsbState();
-  }, forceHttp ? 1000 : null);
 
   // request keyboard led state from the device
   useEffect(() => {
-    if (rpcDataChannel?.readyState !== "open") return;
-    if (keyboardLedState !== undefined) return;
-    send("getKeyboardLedState", {}, resp => {
-      if ("error" in resp) {
-        // -32601 means the method is not supported
-        if (resp.error.code === -32601) {
-          setKeyboardLedStateSyncAvailable(false);
-          console.error("Failed to get keyboard led state, disabling sync", resp.error);
-        } else {
-          console.error("Failed to get keyboard led state", resp.error);
+    if (!forceHttp && rpcDataChannel?.readyState !== "open") return;
+    // Only host mode reads the device. In browser mode asking here would put the
+    // device's (often unknown) values on top of the browser's own readings.
+    if (keyboardLedSync !== "host") return;
+    // Query state belongs to this connection and LED source, not the component.
+    let disposed = false;
+    let pending = false;
+    let received = false;
+    let disabled = false;
+    let generation = 0;
+    let timeout: ReturnType<typeof setTimeout> | undefined;
+
+    // The device only pushes a new state when the host changes its lock lights,
+    // and the host may not have reported yet when the channel opens. Retry until
+    // the first answer arrives instead of leaving the panel blank forever.
+    const request = () => {
+      if (disposed || disabled || pending || received) return;
+      pending = true;
+      const requestGeneration = ++generation;
+      timeout = setTimeout(() => {
+        generation++;
+        pending = false;
+      }, 2000);
+      send("getKeyboardLedState", {}, resp => {
+        if (disposed || generation !== requestGeneration ||
+            useSettingsStore.getState().keyboardLedSync !== "host") return;
+        clearTimeout(timeout);
+        pending = false;
+        if ("error" in resp) {
+          // -32601 means the method is not supported
+          if (resp.error.code === -32601) {
+            disabled = true;
+            setKeyboardLedStateSyncAvailable(false);
+            console.error("Failed to get keyboard led state, disabling sync", resp.error);
+          } else {
+            console.error("Failed to get keyboard led state, will retry", resp.error);
+          }
+          return;
         }
-        return;
-      }
-      console.log("Keyboard led state", resp.result);
-      setKeyboardLedState(resp.result as KeyboardLedState);
-      setKeyboardLedStateSyncAvailable(true);
-    });
-  }, [rpcDataChannel?.readyState, send, setKeyboardLedState, setKeyboardLedStateSyncAvailable, keyboardLedState]);
+        console.log("Keyboard led state", resp.result);
+        received = (resp.result as KeyboardLedState).reported !== false;
+        setKeyboardLedState(resp.result as KeyboardLedState);
+        setKeyboardLedStateSyncAvailable(true);
+      });
+    };
+
+    request();
+    const timer = setInterval(request, 2000);
+    return () => {
+      disposed = true;
+      clearTimeout(timeout);
+      clearInterval(timer);
+    };
+  }, [rpcDataChannel, forceHttp, keyboardLedSync, send, setKeyboardLedState, setKeyboardLedStateSyncAvailable]);
 
   const diskChannel = useRTCStore(state => state.diskChannel)!;
   const file = useMountMediaStore(state => state.localFile)!;
@@ -726,13 +981,22 @@ export default function PCHome() {
   const setAppVersion = useDeviceStore(state => state.setAppVersion);
   const setSystemVersion = useDeviceStore(state => state.setSystemVersion);
   const [lowSystemVersionPromptDismissed, setLowSystemVersionPromptDismissed] = useState(false);
+  const versionRequestInFlight = useRef<{ channel: RTCDataChannel | null; http: boolean } | null>(null);
 
   useEffect(() => {
     if (appVersion && systemVersion) return;
+    if (!forceHttp && rpcDataChannel?.readyState !== "open") return;
+    const pending = versionRequestInFlight.current;
+    if (pending?.channel === rpcDataChannel && pending.http === forceHttp) return;
+    const request = { channel: rpcDataChannel, http: forceHttp };
+    versionRequestInFlight.current = request;
 
     send("getLocalUpdateStatus", {}, async resp => {
+      // A response from the previous connection must not finish a newer query.
+      if (versionRequestInFlight.current !== request) return;
+      versionRequestInFlight.current = null;
       if ("error" in resp) {
-        notifications.error(`Failed to get device version: ${resp.error}`);
+        console.error("Failed to get device version:", resp.error);
         return
       }
 
@@ -740,7 +1004,7 @@ export default function PCHome() {
       setAppVersion(result.appVersion);
       setSystemVersion(result.systemVersion);
     });
-  }, [appVersion, send, setAppVersion, setSystemVersion, systemVersion]);
+  }, [appVersion, forceHttp, rpcDataChannel, send, setAppVersion, setSystemVersion, systemVersion]);
 
   const isSystemVersionTooLow = useMemo(() => {
     const baseCurrentVersion = semver.coerce(systemVersion ?? "")?.version;
@@ -760,8 +1024,13 @@ export default function PCHome() {
     const isDisconnected = peerConnectionState === "disconnected" && !forceHttp;
 
     const isOtherSession = location.pathname.includes("other-session");
+    // The sidebar renders below the z-20 overlay layer and its card takes pointer
+    // events, so an open settings panel would be unreachable while this element is
+    // mounted. Mobile already yields to the sidebar the same way.
+    const hasActiveSidebar = sidebarView !== null;
 
     if (isOtherSession) return null;
+    if (hasActiveSidebar) return null;
     if (peerConnectionState === "connected") return null;
     if (isDisconnected) {
       return <PeerConnectionDisconnectedOverlay show={true} />;
@@ -771,30 +1040,38 @@ export default function PCHome() {
       return (
         <ConnectionFailedOverlay show={true} setupPeerConnection={setupPeerConnection} />
       );
-    if (forceHttp) return null;
-
+    // The HTTP transport reconnects in the background, so its retry window shows
+    // the same loading overlay as a WebRTC handshake instead of a frozen frame.
     if (isPeerConnectionLoading) {
       return <LoadingConnectionOverlay show={true} text={loadingMessage} />;
     }
 
+    if (forceHttp) return null;
+
     return null;
   }, [
     connectionFailed,
+    forceHttp,
     loadingMessage,
     location.pathname,
     peerConnection,
     peerConnectionState,
     setupPeerConnection,
+    sidebarView,
   ]);
 
   const { isDark } = useTheme();
+  const { barsVisible, showBars, revealBars, scheduleHideBars } = useBarsAutoHide();
 
   const language = useSettingsStore(state => state.language);
-  const { setCurrentLang } = useReactAt();
+  const applyLanguage = useApplyLanguage();
+  // The device config owns the language choice, so a browser with an empty
+  // profile still opens in the configured one.
+  useDeviceLanguageBootstrap();
   // Initialize Language
   useEffect(() => {
-    setCurrentLang(language, language === 'en' ? enJSON : zhJSON);
-  }, [language, setCurrentLang]);
+    void applyLanguage(language);
+  }, [language, applyLanguage]);
 
   return (
     <FeatureFlagProvider appVersion={appVersion}>
@@ -846,8 +1123,24 @@ export default function PCHome() {
           </div>
         </FocusTrap>
 
+        <BarsHotZones
+          barsVisible={barsVisible}
+          showBars={showBars}
+          revealBars={revealBars}
+          scheduleHideBars={scheduleHideBars}
+        />
         <div className={`grid h-full grid-rows-(--grid-headerBody) select-none ${dark_bg_style_fun(isDark)}`}>
-          <BarTop requestFullscreen={handleRequestFullscreen} />
+          <div
+            onMouseEnter={showBars}
+            onMouseLeave={scheduleHideBars}
+            className={`transition-[max-height,opacity] duration-300 ease-out ${
+              barsVisible
+                ? "max-h-10 overflow-visible opacity-100"
+                : "max-h-0 overflow-hidden opacity-0 pointer-events-none"
+            }`}
+          >
+            <BarTop requestFullscreen={handleRequestFullscreen} />
+          </div>
           <div className="relative flex h-full w-full overflow-hidden">
             <Desktop isFullscreen={isFullscreen} />
             <div
@@ -862,7 +1155,17 @@ export default function PCHome() {
 
             <SidebarContainer sidebarView={sidebarView} />
           </div>
-          <BottomBar />
+          <div
+            onMouseEnter={showBars}
+            onMouseLeave={scheduleHideBars}
+            className={`transition-[max-height,opacity] duration-300 ease-out ${
+              barsVisible
+                ? "max-h-10 overflow-visible opacity-100"
+                : "max-h-0 overflow-hidden opacity-0 pointer-events-none"
+            }`}
+          >
+            <BottomBar />
+          </div>
         </div>
       </div>
 

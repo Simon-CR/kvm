@@ -1,6 +1,7 @@
 package kvm
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -8,15 +9,23 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"reflect"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/pion/webrtc/v4"
 	"go.bug.st/serial"
 
+	"kvm/internal/firewall"
+	"kvm/internal/hw"
+	"kvm/internal/mcp"
+	"kvm/internal/ota"
 	"kvm/internal/usbgadget"
+	"kvm/internal/vpntool"
+	"kvm/internal/webrtcudp"
 )
 
 type JSONRPCRequest struct {
@@ -78,7 +87,9 @@ func writeJSONRPCEvent(event string, params interface{}, session *Session) {
 		return
 	}
 	if session == nil || session.RPCChannel == nil {
-		jsonRpcLogger.Info().Msg("RPC channel not available")
+		// Startup broadcasts reach here once per event type before a client
+		// connects, so INFO floods the log with a line per event.
+		jsonRpcLogger.Debug().Msg("RPC channel not available")
 		return
 	}
 
@@ -93,7 +104,41 @@ func writeJSONRPCEvent(event string, params interface{}, session *Session) {
 	}
 }
 
-func DispatchRPCRequest(request JSONRPCRequest) (JSONRPCResponse, error) {
+func DispatchRPCRequest(request JSONRPCRequest, authSession string) (JSONRPCResponse, error) {
+	// RTC connections outlive their initial HTTP authentication.
+	configLock.Lock()
+	authorized := config.LocalAuthMode == "noPassword" || authn.ValidLocalSession(authSession)
+	configLock.Unlock()
+	if !authorized {
+		return JSONRPCResponse{
+			JSONRPC: "2.0",
+			Error: map[string]interface{}{
+				"code":    -32004,
+				"message": "Unauthorized",
+			},
+			ID: request.ID,
+		}, nil
+	}
+
+	// A keyboard report from the Web UI is one writer among several: without the
+	// input lease it could land in the middle of a string typed by an MCP tool
+	// and scramble the text on the remote host. keypressReport is the same kind
+	// of writer and must hold the same lease.
+	if request.Method == "keyboardReport" || request.Method == "keypressReport" {
+		release, err := mcp.AcquireInput(mcp.OwnerWeb, mcp.DefaultInputHold)
+		if err != nil {
+			return JSONRPCResponse{
+				JSONRPC: "2.0",
+				Error: map[string]interface{}{
+					"code":    -32000,
+					"message": err.Error(),
+				},
+				ID: request.ID,
+			}, nil
+		}
+		defer release()
+	}
+
 	handler, ok := rpcHandlers[request.Method]
 	if !ok {
 		return JSONRPCResponse{
@@ -106,12 +151,19 @@ func DispatchRPCRequest(request JSONRPCRequest) (JSONRPCResponse, error) {
 		}, nil
 	}
 
+	if handler.BindSession != nil {
+		handler.Func = handler.BindSession(authSession)
+	}
 	result, err := callRPCHandler(handler, request.Params)
 	if err != nil {
+		code := -32603
+		if errors.Is(err, errDeveloperModeLocked) {
+			code = -32003
+		}
 		return JSONRPCResponse{
 			JSONRPC: "2.0",
 			Error: map[string]interface{}{
-				"code":    -32603,
+				"code":    code,
 				"message": "Internal error",
 				"data":    err.Error(),
 			},
@@ -127,6 +179,10 @@ func DispatchRPCRequest(request JSONRPCRequest) (JSONRPCResponse, error) {
 }
 
 func onRPCMessage(message webrtc.DataChannelMessage, session *Session) {
+	if session.isClosed() {
+		return
+	}
+
 	var request JSONRPCRequest
 	err := json.Unmarshal(message.Data, &request)
 	if err != nil {
@@ -154,7 +210,7 @@ func onRPCMessage(message webrtc.DataChannelMessage, session *Session) {
 
 	scopedLogger.Trace().Msg("Received RPC request")
 
-	response, _ := DispatchRPCRequest(request)
+	response, _ := DispatchRPCRequest(request, session.authSession)
 
 	if isJSONRPCNotification(request) {
 		return
@@ -191,12 +247,12 @@ func rpcClearLocalPackage() error {
 
 func rpcGetBootStorageType() (*BootStorageTypeResponse, error) {
 	return &BootStorageTypeResponse{
-		Type: string(GetBootStorageType()),
+		Type: string(hwBox.BootStorage()),
 	}, nil
 }
 
 func rpcGetDeviceID() (string, error) {
-	return GetDeviceID(), nil
+	return hwBox.DeviceID(), nil
 }
 
 func rpcReboot(force bool) error {
@@ -405,10 +461,21 @@ func rpcGetEDID() (string, error) {
 	return "", errors.New("EDID not found in response")
 }
 
+// defaultEdidHex is the EDID the app reports when nothing else is configured.
+// It is a full 256-byte EDID: a 128-byte base block followed by a 128-byte
+// CEA-861 extension block. Byte 126 (extension count) must stay consistent with
+// the length, otherwise hosts may reject the EDID.
+const defaultEdidHex = "00ffffffffffff0052620188008888881c150103800000780a0dc9a05747982712484c00000001010101010101010101010101010101023a801871382d40582c4500c48e2100001e011d007251d01e206e285500c48e2100001e000000fc00543734392d6648443732300a20000000fd00147801ff1d000a202020202020017b02031a714790040201112205230907018301000065030c0010008c0ad08a20e02d10103e9600138e2100001ed80980a020e02d101060a200c48e210000188c0ad090204031200c405500483900000018011d801871382d40582c4500c06c00000018011d8018711c1620582c2500c06c00000018000000000000000000000032"
+
+// legacyTruncatedEdidHex is the base block of defaultEdidHex. Older builds used
+// only this prefix as the default, which produced an EDID that announced one
+// extension block without carrying it.
+var legacyTruncatedEdidHex = defaultEdidHex[:256]
+
 func rpcSetEDID(edid string) error {
 	if edid == "" {
 		logger.Info().Msg("Restoring EDID to default")
-		edid = "00ffffffffffff0052620188008888881c150103800000780a0dc9a05747982712484c00000001010101010101010101010101010101023a801871382d40582c4500c48e2100001e011d007251d01e206e285500c48e2100001e000000fc00543734392d6648443732300a20000000fd00147801ff1d000a202020202020017b"
+		edid = defaultEdidHex
 	} else {
 		logger.Info().Str("edid", edid).Msg("Setting EDID")
 	}
@@ -423,17 +490,43 @@ func rpcSetEDID(edid string) error {
 	return nil
 }
 
+func rpcGetDefaultEDID() (string, error) {
+	return defaultEdidHex, nil
+}
+
+// The hdmi-to-csi bridge drivers expose their force_hpd module parameter under
+// their own module name. A board carries only one of the two bridges, so every
+// node that exists is written and none of them is treated as mandatory.
+var forceHpdNodes = []string{
+	"/sys/module/tc35874x/parameters/force_hpd",
+	"/sys/module/rk628_csi/parameters/force_hpd",
+}
+
 func rpcSetForceHpd(forceHpd bool) error {
 	forceHpdValue := 0
 	if forceHpd {
 		forceHpdValue = 1
 	}
 
-	forceHpdPath := "/sys/module/tc35874x/parameters/force_hpd"
-	err := os.WriteFile(forceHpdPath, []byte(fmt.Sprintf("%d\n", forceHpdValue)), 0644)
-	if err != nil {
-		logger.Error().Err(err).Bool("force_hpd", forceHpd).Msg("Failed to set force_hpd parameter")
-		return fmt.Errorf("failed to set force_hpd parameter: %w", err)
+	applied := 0
+	for _, node := range forceHpdNodes {
+		if _, err := os.Stat(node); err != nil {
+			continue
+		}
+
+		if err := os.WriteFile(node, []byte(fmt.Sprintf("%d\n", forceHpdValue)), 0644); err != nil {
+			logger.Error().Err(err).Bool("force_hpd", forceHpd).Str("node", node).
+				Msg("Failed to set force_hpd parameter")
+			continue
+		}
+
+		logger.Info().Str("node", node).Msg("force_hpd parameter applied")
+		applied++
+	}
+
+	if applied == 0 {
+		logger.Error().Bool("force_hpd", forceHpd).Msg("No force_hpd parameter found")
+		return errors.New("failed to set force_hpd parameter: no supported hdmi bridge driver found")
 	}
 
 	logger.Info().Bool("force_hpd", forceHpd).Msg("Force HPD setting applied")
@@ -447,25 +540,71 @@ func rpcSetForceHpd(forceHpd bool) error {
 }
 
 func rpcGetForceHpd() (bool, error) {
-	forceHpdPath := "/sys/module/tc35874x/parameters/force_hpd"
-	data, err := os.ReadFile(forceHpdPath)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return config.ForceHpd, nil
+	for _, node := range forceHpdNodes {
+		data, err := os.ReadFile(node)
+		if err != nil {
+			if !os.IsNotExist(err) {
+				logger.Warn().Err(err).Str("node", node).Msg("Failed to read force_hpd parameter")
+			}
+			continue
 		}
-		logger.Error().Err(err).Msg("Failed to read force_hpd parameter")
-		return config.ForceHpd, fmt.Errorf("failed to read force_hpd parameter: %w", err)
-	}
 
-	forceHpdValue := strings.TrimSpace(string(data))
-	if forceHpdValue == "1" {
-		return true, nil
-	} else if forceHpdValue == "0" {
-		return false, nil
-	} else {
-		logger.Warn().Str("force_hpd_value", forceHpdValue).Msg("Unexpected force_hpd value, using config value")
+		forceHpdValue := strings.TrimSpace(string(data))
+		switch forceHpdValue {
+		case "1":
+			return true, nil
+		case "0":
+			return false, nil
+		}
+
+		logger.Warn().Str("node", node).Str("force_hpd_value", forceHpdValue).
+			Msg("Unexpected force_hpd value, using config value")
 		return config.ForceHpd, nil
 	}
+
+	return config.ForceHpd, nil
+}
+
+// The hdmi-to-csi bridge drivers expose a write-only "replug" node that
+// emulates an unplug/plug cycle inside the driver: HPD is dropped, the stale
+// link state is thrown away and the phy/csi path is reprogrammed. Boards with
+// only one of the two bridges end up with exactly one match, and a board whose
+// driver predates the node matches nothing.
+var hdmiReplugNodes = []string{
+	"/sys/bus/i2c/devices/*/replug",
+	"/sys/kernel/debug/rk628/*/replug",
+}
+
+type HdmiReconnectResult struct {
+	Triggered int      `json:"triggered"`
+	Nodes     []string `json:"nodes"`
+}
+
+func rpcReconnectHdmi() (*HdmiReconnectResult, error) {
+	result := &HdmiReconnectResult{Nodes: []string{}}
+
+	for _, pattern := range hdmiReplugNodes {
+		matches, err := filepath.Glob(pattern)
+		if err != nil {
+			continue
+		}
+		for _, node := range matches {
+			if err := os.WriteFile(node, []byte("1"), 0644); err != nil {
+				logger.Warn().Err(err).Str("node", node).Msg("hdmi replug trigger failed")
+				continue
+			}
+
+			logger.Info().Str("node", node).Msg("hdmi replug triggered")
+			result.Nodes = append(result.Nodes, node)
+			result.Triggered++
+		}
+	}
+
+	if result.Triggered == 0 {
+		return result, errors.New("no hdmi replug node found, the hdmi bridge driver does not support it")
+	}
+
+	return result, nil
 }
 
 func rpcGetLocalUpdateStatus() (*LocalMetadata, error) {
@@ -480,7 +619,7 @@ func rpcGetLocalUpdateStatus() (*LocalMetadata, error) {
 }
 
 func rpcGetUpdateStatus() (*UpdateStatus, error) {
-	updateStatus, err := GetUpdateStatus(context.Background(), GetDeviceID())
+	updateStatus, err := GetUpdateStatus(context.Background(), hwBox.DeviceID())
 	// to ensure backwards compatibility,
 	// if there's an error, we won't return an error, but we will set the error field
 	if err != nil {
@@ -505,18 +644,18 @@ func rpcGetSelfSignatureStatus() (*SelfSignatureStatus, error) {
 
 func getSelfSignatureStatus() *SelfSignatureStatus {
 	status := &SelfSignatureStatus{}
-	publicKey := getOTAPublicKey()
+	publicKey := otaClient.GetOTAPublicKey()
 
 	appBinPath := "/userdata/picokvm/bin/kvm_app"
 	appSigPath := appBinPath + ".sig"
 
-	status.AppSignatureAbsent = isSigFileAbsent(appSigPath)
+	status.AppSignatureAbsent = ota.IsSigFileAbsent(appSigPath)
 
 	if !status.AppSignatureAbsent {
 		if publicKey == nil {
 			status.AppNoPublicKey = true
 		} else {
-			status.AppSignatureInvalid = !verifyLocalFileSignature(appBinPath, appSigPath, publicKey)
+			status.AppSignatureInvalid = !ota.VerifyLocalFileSignature(appBinPath, appSigPath, publicKey)
 		}
 	}
 
@@ -524,8 +663,15 @@ func getSelfSignatureStatus() *SelfSignatureStatus {
 }
 
 func rpcTryUpdate() error {
+	// Installing an update writes to the system partitions. Official release
+	// channels stay open because they ship packages signed by the project; a
+	// custom URL or an uploaded package is arbitrary code, so it needs the same
+	// human check as opening a shell.
+	if !devModeEnabled() && !updateSourceIsOfficial(otaClient.Source()) {
+		return errors.New("developer mode is required to install updates from this source")
+	}
 	go func() {
-		err := TryUpdate(context.Background(), GetDeviceID())
+		err := TryUpdate(context.Background(), hwBox.DeviceID())
 		if err != nil {
 			logger.Warn().Err(err).Msg("failed to try update")
 		}
@@ -542,11 +688,97 @@ func rpcUpdateSignatures() (*SignatureUpdateResult, error) {
 }
 
 func rpcGetCustomUpdateBaseURL() (string, error) {
-	return customUpdateBaseURL, nil
+	return otaClient.CustomBaseURL(), nil
 }
 
 func rpcSetCustomUpdateBaseURL(baseURL string) error {
-	customUpdateBaseURL = baseURL
+	otaClient.SetCustomBaseURL(baseURL)
+	return nil
+}
+
+// defaultMobileVirtualMouseLayout mirrors the web UI defaults: one centred row
+// of widgets that is easy to reach with a thumb.
+func defaultMobileVirtualMouseLayout() *MobileVirtualMouseConfig {
+	return &MobileVirtualMouseConfig{
+		// Off by default: the overlay is opt-in so it never covers the video
+		// before the user asks for it.
+		Enabled: false,
+		Speed:   1,
+		Widgets: map[string]MobileVirtualMouseWidget{
+			"joystick": {X: 0.169, Y: 0.452, Scale: 1, Opacity: 1, Enabled: true},
+			"left":     {X: 0.4, Y: 0.467, Scale: 1, Opacity: 1, Enabled: true},
+			"right":    {X: 0.559, Y: 0.467, Scale: 1, Opacity: 1, Enabled: true},
+			"wheel":    {X: 0.728, Y: 0.437, Scale: 1, Opacity: 1, Enabled: true},
+		},
+	}
+}
+
+func clampVirtualMouseValue(value, low, high float64) float64 {
+	if value < low {
+		return low
+	}
+	if value > high {
+		return high
+	}
+	return value
+}
+
+// sanitizeMobileVirtualMouseLayout keeps a client-supplied layout usable: every
+// known widget exists exactly once and stays reachable inside the overlay.
+func sanitizeMobileVirtualMouseLayout(input MobileVirtualMouseConfig) MobileVirtualMouseConfig {
+	defaults := defaultMobileVirtualMouseLayout()
+	out := MobileVirtualMouseConfig{
+		Enabled: input.Enabled,
+		Speed:   defaults.Speed,
+		Widgets: make(map[string]MobileVirtualMouseWidget, len(defaults.Widgets)),
+	}
+	if input.Speed > 0 {
+		out.Speed = clampVirtualMouseValue(input.Speed, 0.5, 8)
+	}
+	for key, fallback := range defaults.Widgets {
+		widget, ok := input.Widgets[key]
+		if !ok {
+			out.Widgets[key] = fallback
+			continue
+		}
+		sanitized := MobileVirtualMouseWidget{
+			X:       clampVirtualMouseValue(widget.X, 0, 1),
+			Y:       clampVirtualMouseValue(widget.Y, 0, 1),
+			Scale:   fallback.Scale,
+			Opacity: fallback.Opacity,
+			Enabled: widget.Enabled,
+		}
+		if widget.Scale > 0 {
+			sanitized.Scale = clampVirtualMouseValue(widget.Scale, 0.5, 2)
+		}
+		if widget.Opacity > 0 {
+			sanitized.Opacity = clampVirtualMouseValue(widget.Opacity, 0.2, 1)
+		}
+		out.Widgets[key] = sanitized
+	}
+	return out
+}
+
+func rpcGetMobileVirtualMouse() (*MobileVirtualMouseConfig, error) {
+	if config.MobileVirtualMouse == nil {
+		return defaultMobileVirtualMouseLayout(), nil
+	}
+	// The stored layout can come from a hand-edited config.json or an older build,
+	// so it is normalised on the way out as well as on the way in.
+	sanitized := sanitizeMobileVirtualMouseLayout(*config.MobileVirtualMouse)
+	return &sanitized, nil
+}
+
+func rpcSetMobileVirtualMouse(layout string) error {
+	var parsed MobileVirtualMouseConfig
+	if err := json.Unmarshal([]byte(layout), &parsed); err != nil {
+		return fmt.Errorf("invalid virtual mouse layout: %w", err)
+	}
+	sanitized := sanitizeMobileVirtualMouseLayout(parsed)
+	config.MobileVirtualMouse = &sanitized
+	if err := SaveConfig(); err != nil {
+		return fmt.Errorf("failed to save virtual mouse layout: %w", err)
+	}
 	return nil
 }
 
@@ -577,6 +809,9 @@ func rpcSetUpdateDownloadProxy(proxy string) error {
 }
 
 func rpcSetDisplayRotation(params DisplayRotationSettings) error {
+	displaySettingsMu.Lock()
+	defer displaySettingsMu.Unlock()
+
 	var err error
 	_, err = lvDispSetRotation(params.Rotation)
 	if err == nil {
@@ -597,9 +832,11 @@ func rpcGetDisplayRotation() (*DisplayRotationSettings, error) {
 func rpcSetBacklightSettings(params BacklightSettings) error {
 	blConfig := params
 
-	// NOTE: by default, the frontend limits the brightness to 64, as that's what the device originally shipped with.
-	if blConfig.MaxBrightness > 255 || blConfig.MaxBrightness < 0 {
-		return fmt.Errorf("maxBrightness must be between 0 and 255")
+	// MaxBrightness is a percentage (10-100), the same unit the touchscreen slider uses.
+	// Values below 10 would look like the panel is off, the dedicated display off
+	// action is used for that instead.
+	if blConfig.MaxBrightness > 100 || blConfig.MaxBrightness < 10 {
+		return fmt.Errorf("maxBrightness must be between 10 and 100")
 	}
 
 	if blConfig.DimAfter < 0 {
@@ -610,7 +847,7 @@ func rpcSetBacklightSettings(params BacklightSettings) error {
 		return fmt.Errorf("offAfter must be a positive integer")
 	}
 
-	config.DisplayMaxBrightness = blConfig.MaxBrightness
+	config.DisplayBrightnessPercent = blConfig.MaxBrightness
 	config.DisplayDimAfterSec = blConfig.DimAfter
 	config.DisplayOffAfterSec = blConfig.OffAfter
 
@@ -618,7 +855,12 @@ func rpcSetBacklightSettings(params BacklightSettings) error {
 		return fmt.Errorf("failed to save config: %w", err)
 	}
 
-	logger.Info().Int("max_brightness", config.DisplayMaxBrightness).Int("dim_after", config.DisplayDimAfterSec).Int("off_after", config.DisplayOffAfterSec).Msg("rpc: display: settings applied")
+	// Keep the touchscreen backlight slider in sync with the web UI value.
+	displaySettingsMu.Lock()
+	pushBacklightToDisplay(config.DisplayBrightnessPercent)
+	displaySettingsMu.Unlock()
+
+	logger.Info().Int("max_brightness", config.DisplayBrightnessPercent).Int("dim_after", config.DisplayDimAfterSec).Int("off_after", config.DisplayOffAfterSec).Msg("rpc: display: settings applied")
 
 	// If the device started up with auto-dim and/or auto-off set to zero, the display init
 	// method will not have started the tickers. So in case that has changed, attempt to start the tickers now.
@@ -634,10 +876,28 @@ func rpcSetBacklightSettings(params BacklightSettings) error {
 
 func rpcGetBacklightSettings() (*BacklightSettings, error) {
 	return &BacklightSettings{
-		MaxBrightness: config.DisplayMaxBrightness,
+		MaxBrightness: config.DisplayBrightnessPercent,
 		DimAfter:      int(config.DisplayDimAfterSec),
 		OffAfter:      int(config.DisplayOffAfterSec),
 	}, nil
+}
+
+// DisplayState is the payload returned by rpcToggleDisplay.
+type DisplayState struct {
+	On bool `json:"on"`
+}
+
+// rpcToggleDisplay switches the panel between dark and the configured
+// brightness, backing the one click display off button in the web UI.
+func rpcToggleDisplay() (*DisplayState, error) {
+	on := toggleDisplayPower()
+
+	return &DisplayState{On: on}, nil
+}
+
+// rpcGetDisplayState reports whether the panel is currently lit.
+func rpcGetDisplayState() (*DisplayState, error) {
+	return &DisplayState{On: backlightState != 2}, nil
 }
 
 func rpcSetTimeZone(timeZone string) error {
@@ -666,6 +926,12 @@ const (
 
 type DevModeState struct {
 	Enabled bool `json:"enabled"`
+	// RequiresUnlock tells the WebUI whether enabling the mode costs a
+	// password check. Without a local password the switch stays free.
+	RequiresUnlock bool `json:"requiresUnlock"`
+	// TotpEnabled lets the dialog ask for the second factor up front instead
+	// of failing the first attempt.
+	TotpEnabled bool `json:"totpEnabled"`
 }
 
 type SSHKeyState struct {
@@ -673,18 +939,58 @@ type SSHKeyState struct {
 }
 
 func rpcGetDevModeState() (DevModeState, error) {
-	devModeEnabled := false
-	if _, err := os.Stat(devModeFile); err != nil {
-		if !os.IsNotExist(err) {
-			return DevModeState{}, fmt.Errorf("error checking dev mode file: %w", err)
-		}
-	} else {
-		devModeEnabled = true
+	devModeOn, err := devModeState()
+	if err != nil {
+		return DevModeState{}, fmt.Errorf("error checking dev mode file: %w", err)
 	}
 
+	configLock.Lock()
+	requiresUnlock := config.LocalAuthMode == "password"
+	totpEnabled := config.TotpEnabled
+	configLock.Unlock()
+
 	return DevModeState{
-		Enabled: devModeEnabled,
+		Enabled:        devModeOn,
+		RequiresUnlock: requiresUnlock,
+		TotpEnabled:    totpEnabled,
 	}, nil
+}
+
+// requireDevMode rejects the developer-only RPCs when the marker file is gone.
+// The WebUI hides these entries in that case; this check is what makes the
+// hiding a rule instead of a suggestion.
+func requireDevMode() error {
+	if !devModeEnabled() {
+		return errDeveloperModeDisabled
+	}
+	return nil
+}
+
+var errDeveloperModeDisabled = errors.New("developer mode is not enabled")
+
+func rpcSetDevModeState(enabled bool, unlockToken, authSession string) error {
+	configLock.Lock()
+	defer configLock.Unlock()
+
+	// Enabling is the dangerous direction: without password protection there is
+	// no credential to ask for, so the switch stays as open as the rest of the
+	// local API. Disabling only takes capability away and needs no ticket.
+	if enabled && config.LocalAuthMode == "password" && !authn.DevUnlockTicketValid(unlockToken, authSession) {
+		return errDeveloperModeLocked
+	}
+
+	if err := setDevModeState(enabled); err != nil {
+		return fmt.Errorf("error setting dev mode: %w", err)
+	}
+	return nil
+}
+
+var errDeveloperModeLocked = errors.New("developer mode requires a password and two-factor verification")
+
+func bindDevModeSession(authSession string) interface{} {
+	return func(enabled bool, unlockToken string) error {
+		return rpcSetDevModeState(enabled, unlockToken, authSession)
+	}
 }
 
 func rpcGetSSHKeyState() (string, error) {
@@ -738,6 +1044,8 @@ func rpcSetTLSState(state TLSState) error {
 type RPCHandler struct {
 	Func   interface{}
 	Params []string
+	// BindSession supplies transport-authenticated identity, never client params.
+	BindSession func(string) interface{}
 }
 
 // call the handler but recover from a panic to ensure our RPC thread doesn't collapse on malformed calls
@@ -900,15 +1208,84 @@ func rpcIsUpdatePending() (bool, error) {
 }
 
 func rpcGetUsbEmulationState() (bool, error) {
-	return gadget.IsUDCBound()
+	currentGadget := gadget
+	if currentGadget == nil {
+		return false, nil
+	}
+
+	bound, err := currentGadget.IsUDCBound()
+	if err != nil {
+		return false, err
+	}
+
+	// The intent alone is not enough: reporting it while the attach is broken
+	// would show a running switch over a device the host cannot see.
+	return currentGadget.EmulationEnabled() && bound, nil
+}
+
+// setUsbEmulationIntent persists what the user asked for. It is the only record
+// that can separate a deliberate shutdown from a broken attach later on, because
+// the gadget state in sysfs looks identical in both cases.
+func setUsbEmulationIntent(enabled bool) error {
+	ensureConfigLoaded()
+	if config.UsbEmulationEnabled == enabled {
+		return nil
+	}
+
+	previous := config.UsbEmulationEnabled
+	config.UsbEmulationEnabled = enabled
+	if err := SaveConfig(); err != nil {
+		config.UsbEmulationEnabled = previous
+		return fmt.Errorf("failed to save config: %w", err)
+	}
+
+	return nil
 }
 
 func rpcSetUsbEmulationState(enabled bool) error {
-	if enabled {
-		return gadget.BindUDCToDWC3()
-	} else {
-		return gadget.UnbindUDCToDWC3()
+	if gadget == nil {
+		return fmt.Errorf("USB gadget not initialized")
 	}
+	if !enabled {
+		// The intent is recorded before the teardown: the watchdog reads it, and
+		// leaving it true while the controller is going down would let the
+		// watchdog re-bind the gadget right after the user asked for it off.
+		if err := setUsbEmulationIntent(false); err != nil {
+			return err
+		}
+
+		if err := gadget.DisableEmulation(); err != nil {
+			return fmt.Errorf("failed to disable USB emulation: %w", err)
+		}
+
+		checkUSBState()
+		writeJSONRPCEvent("usbEmulationState", false, currentSession.Load())
+		return nil
+	}
+
+	// Rebuild with the persisted intent. A disabled instance writes configuration
+	// without attaching; EnableEmulation then registers the controller and attaches.
+	if err := rpcReinitializeUsbGadget(); err != nil {
+		return fmt.Errorf("failed to reinitialize USB gadget before enabling emulation: %w", err)
+	}
+
+	if !config.UsbEmulationEnabled {
+		if err := gadget.EnableEmulation(); err != nil {
+			return fmt.Errorf("failed to enable USB emulation: %w", err)
+		}
+	}
+
+	// Recorded only once the gadget is really attached, so a failed enable stays
+	// visible as "off" instead of leaving the switch on over a dead device.
+	if err := setUsbEmulationIntent(true); err != nil {
+		if disableErr := gadget.DisableEmulation(); disableErr != nil {
+			jsonRpcLogger.Error().Err(disableErr).Msg("failed to detach USB gadget after saving emulation intent failed")
+		}
+		return err
+	}
+	checkUSBState()
+	writeJSONRPCEvent("usbEmulationState", true, currentSession.Load())
+	return nil
 }
 
 func rpcGetUsbEnhancedDetection() (bool, error) {
@@ -963,6 +1340,10 @@ func rpcSetWakeOnLanDevices(params SetWakeOnLanDevicesParams) error {
 }
 
 func rpcResetConfig() error {
+	if err := requireDevMode(); err != nil {
+		return err
+	}
+
 	loadedConfig := *defaultConfig
 	config = &loadedConfig
 	if err := SaveConfig(); err != nil {
@@ -974,6 +1355,10 @@ func rpcResetConfig() error {
 }
 
 func rpcGetConfigRaw() (string, error) {
+	if err := requireDevMode(); err != nil {
+		return "", err
+	}
+
 	configLock.Lock()
 	defer configLock.Unlock()
 
@@ -986,13 +1371,17 @@ func rpcGetConfigRaw() (string, error) {
 }
 
 func rpcSetConfigRaw(configStr string) error {
-	var newConfig Config
-	if err := json.Unmarshal([]byte(configStr), &newConfig); err != nil {
-		return fmt.Errorf("failed to unmarshal config: %w", err)
+	if err := requireDevMode(); err != nil {
+		return err
+	}
+
+	newConfig, err := decodeRawConfig(configStr)
+	if err != nil {
+		return err
 	}
 
 	configLock.Lock()
-	config = &newConfig
+	config = newConfig
 	configLock.Unlock()
 
 	if err := SaveConfig(); err != nil {
@@ -1003,17 +1392,37 @@ func rpcSetConfigRaw(configStr string) error {
 	return nil
 }
 
+func decodeRawConfig(configStr string) (*Config, error) {
+	var cfg *Config
+	if err := json.Unmarshal([]byte(configStr), &cfg); err != nil {
+		return nil, fmt.Errorf("failed to unmarshal config: %w", err)
+	}
+	if cfg == nil {
+		return nil, errors.New("expected a config JSON object")
+	}
+	if err := cfg.webRTCUDPPorts().Validate(); err != nil {
+		return nil, err
+	}
+	return cfg, nil
+}
+
 type RtcServersConfig struct {
 	STUN        string       `json:"stun"`
 	DefaultSTUN string       `json:"defaultStun"`
 	TurnServers []TurnServer `json:"turnServers"`
+	// A zero range means the UDP transport picks dynamic ports.
+	UDPPortMin uint16 `json:"udpPortMin"`
+	UDPPortMax uint16 `json:"udpPortMax"`
 }
 
 func rpcGetRtcServersConfig() (RtcServersConfig, error) {
+	ports := config.webRTCUDPPorts()
 	return RtcServersConfig{
 		STUN:        config.STUN,
 		DefaultSTUN: DefaultSTUN,
 		TurnServers: config.TurnServers,
+		UDPPortMin:  ports.Min,
+		UDPPortMax:  ports.Max,
 	}, nil
 }
 
@@ -1032,6 +1441,27 @@ func rpcSetTurnServers(params SetTurnServersParams) error {
 		config.TurnServers = []TurnServer{}
 	}
 	return SaveConfig()
+}
+
+type SetWebRTCUDPPortsParams struct {
+	Min uint16 `json:"min"`
+	Max uint16 `json:"max"`
+}
+
+// rpcSetWebRTCUDPPorts stores the UDP port range. The range is bound when the
+// transport starts, so the caller must restart the device for it to take effect.
+func rpcSetWebRTCUDPPorts(params SetWebRTCUDPPortsParams) error {
+	ports := webrtcudp.Ports{Min: params.Min, Max: params.Max}
+	if err := ports.Validate(); err != nil {
+		return err
+	}
+
+	configLock.Lock()
+	defer configLock.Unlock()
+
+	config.WebRTCUDPPortMin = webRTCUDPPort(params.Min)
+	config.WebRTCUDPPortMax = webRTCUDPPort(params.Max)
+	return saveConfigLocked()
 }
 
 type IceServerJSON struct {
@@ -1073,21 +1503,23 @@ func rpcSetActiveExtension(extensionId string) error {
 }
 
 type SerialSettings struct {
-	BaudRate string `json:"baudRate"`
-	DataBits string `json:"dataBits"`
-	StopBits string `json:"stopBits"`
-	Parity   string `json:"parity"`
+	BaudRate  string `json:"baudRate"`
+	DataBits  string `json:"dataBits"`
+	StopBits  string `json:"stopBits"`
+	Parity    string `json:"parity"`
+	Connected bool   `json:"connected"`
 }
 
 func rpcGetSerialSettings() (SerialSettings, error) {
 	settings := SerialSettings{
-		BaudRate: strconv.Itoa(serialPortMode.BaudRate),
-		DataBits: strconv.Itoa(serialPortMode.DataBits),
-		StopBits: "1",
-		Parity:   "none",
+		BaudRate:  strconv.Itoa(serialPort.Mode().BaudRate),
+		DataBits:  strconv.Itoa(serialPort.Mode().DataBits),
+		StopBits:  "1",
+		Parity:    "none",
+		Connected: serialPort.Device() != nil,
 	}
 
-	switch serialPortMode.StopBits {
+	switch serialPort.Mode().StopBits {
 	case serial.OneStopBit:
 		settings.StopBits = "1"
 	case serial.OnePointFiveStopBits:
@@ -1096,7 +1528,7 @@ func rpcGetSerialSettings() (SerialSettings, error) {
 		settings.StopBits = "2"
 	}
 
-	switch serialPortMode.Parity {
+	switch serialPort.Mode().Parity {
 	case serial.NoParity:
 		settings.Parity = "none"
 	case serial.OddParity:
@@ -1112,14 +1544,14 @@ func rpcGetSerialSettings() (SerialSettings, error) {
 	return settings, nil
 }
 
-var serialPortMode = defaultMode
-
-// loadSerialSettingsFromConfig loads serial port settings from config into serialPortMode.
+// loadSerialSettingsFromConfig loads serial port settings from config into serialPort.Mode().
 // Called during LoadConfig to restore persisted settings.
 func loadSerialSettingsFromConfig() {
 	if config == nil {
 		return
 	}
+
+	serialPort.SetConnected(config.SerialPortEnabled)
 
 	// Only apply if config has serial settings saved (non-zero baud rate)
 	if config.SerialBaudRate == 0 {
@@ -1157,12 +1589,12 @@ func loadSerialSettingsFromConfig() {
 		parity = serial.NoParity
 	}
 
-	serialPortMode = &serial.Mode{
+	serialPort.SetMode(&serial.Mode{
 		BaudRate: baudRate,
 		DataBits: dataBits,
 		StopBits: stopBits,
 		Parity:   parity,
-	}
+	})
 
 	logger.Info().
 		Int("baud_rate", baudRate).
@@ -1179,7 +1611,7 @@ func saveSerialSettingsToConfig() error {
 	}
 
 	var stopBits string
-	switch serialPortMode.StopBits {
+	switch serialPort.Mode().StopBits {
 	case serial.OnePointFiveStopBits:
 		stopBits = "1.5"
 	case serial.TwoStopBits:
@@ -1189,7 +1621,7 @@ func saveSerialSettingsToConfig() error {
 	}
 
 	var parity string
-	switch serialPortMode.Parity {
+	switch serialPort.Mode().Parity {
 	case serial.OddParity:
 		parity = "odd"
 	case serial.EvenParity:
@@ -1202,18 +1634,19 @@ func saveSerialSettingsToConfig() error {
 		parity = "none"
 	}
 
-	config.SerialBaudRate = serialPortMode.BaudRate
-	config.SerialDataBits = serialPortMode.DataBits
+	config.SerialBaudRate = serialPort.Mode().BaudRate
+	config.SerialDataBits = serialPort.Mode().DataBits
 	config.SerialStopBits = stopBits
 	config.SerialParity = parity
+	config.SerialPortEnabled = serialPort.Connected()
 
 	if err := SaveConfig(); err != nil {
 		return fmt.Errorf("failed to save serial settings: %w", err)
 	}
 
 	logger.Info().
-		Int("baud_rate", serialPortMode.BaudRate).
-		Int("data_bits", serialPortMode.DataBits).
+		Int("baud_rate", serialPort.Mode().BaudRate).
+		Int("data_bits", serialPort.Mode().DataBits).
 		Str("stop_bits", stopBits).
 		Str("parity", parity).
 		Msg("serial settings saved to config")
@@ -1270,19 +1703,19 @@ func rpcSetSerialSettings(settings SerialSettings) error {
 		return fmt.Errorf("invalid parity: %s", settings.Parity)
 	}
 
-	serialPortMode = &serial.Mode{
+	serialPort.SetMode(&serial.Mode{
 		BaudRate: baudRate,
 		DataBits: dataBits,
 		StopBits: stopBits,
 		Parity:   parity,
-	}
+	})
 
 	logger.Info().
 		Int("baud_rate", baudRate).
 		Int("data_bits", dataBits).
 		Interface("stop_bits", stopBits).
 		Interface("parity", parity).
-		Msg("serialPortMode updated")
+		Msg("serialPort.Mode() updated")
 
 	// Persist settings to config file
 	if err := saveSerialSettingsToConfig(); err != nil {
@@ -1290,8 +1723,8 @@ func rpcSetSerialSettings(settings SerialSettings) error {
 		// Continue anyway - settings are still applied in memory
 	}
 
-	if port != nil {
-		if err := port.SetMode(serialPortMode); err != nil {
+	if p := serialPort.Device(); p != nil {
+		if err := p.SetMode(serialPort.Mode()); err != nil {
 			logger.Error().Err(err).Msg("failed to set port mode")
 		} else {
 			logger.Info().Msg("port mode updated successfully")
@@ -1306,13 +1739,21 @@ func rpcSetSerialSettings(settings SerialSettings) error {
 // rpcConnectSerial opens the serial port with current settings
 func rpcConnectSerial() error {
 	logger.Info().
-		Int("baud_rate", serialPortMode.BaudRate).
-		Int("data_bits", serialPortMode.DataBits).
+		Int("baud_rate", serialPort.Mode().BaudRate).
+		Int("data_bits", serialPort.Mode().DataBits).
 		Msg("rpcConnectSerial called")
 
-	if err := reopenSerialPort(); err != nil {
+	// Only open when closed: a forced reopen would discard the bytes the kernel
+	// has already buffered.
+	if err := serialPort.EnsureOpen(); err != nil {
 		logger.Error().Err(err).Msg("failed to connect serial port")
 		return fmt.Errorf("failed to connect serial port: %w", err)
+	}
+
+	// Persist the intent so page reloads and reboots keep the port open.
+	serialPort.SetConnected(true)
+	if err := saveSerialSettingsToConfig(); err != nil {
+		logger.Warn().Err(err).Msg("failed to persist serial port enabled state")
 	}
 
 	logger.Info().Msg("serial port connected successfully")
@@ -1323,12 +1764,17 @@ func rpcConnectSerial() error {
 func rpcDisconnectSerial() error {
 	logger.Info().Msg("rpcDisconnectSerial called")
 
-	if port != nil {
-		port.Close()
-		port = nil
+	if serialPort.Device() != nil {
+		serialPort.Close()
 		logger.Info().Msg("serial port disconnected")
 	} else {
 		logger.Warn().Msg("serial port was already disconnected")
+	}
+
+	// Clear the intent so the port is not reopened after a reload or a reboot.
+	serialPort.SetConnected(false)
+	if err := saveSerialSettingsToConfig(); err != nil {
+		logger.Warn().Err(err).Msg("failed to persist serial port enabled state")
 	}
 
 	return nil
@@ -1348,25 +1794,39 @@ func updateUsbRelatedConfig() error {
 	return nil
 }
 
+// currentUsbDevices returns a copy of the live device set, or a zero value when
+// no config has been loaded yet.
+func currentUsbDevices() usbgadget.Devices {
+	if config.UsbDevices == nil {
+		return usbgadget.Devices{}
+	}
+	return *config.UsbDevices
+}
+
 func rpcSetUsbDevices(usbDevices usbgadget.Devices) error {
 	mediaState, _ := rpcGetVirtualMediaState()
 	if mediaState != nil && mediaState.Filename != "" {
-		err := rpcUnmountImage()
+		err := unmountImage(false)
 		if err != nil {
 			jsonRpcLogger.Error().Err(err).Msg("failed to unmount image")
 		}
 	}
+	previous := currentUsbDevices()
+	usbgadget.NormalizeInputMode(&usbDevices, &previous)
 	config.UsbDevices = &usbDevices
 	gadget.SetGadgetDevices(config.UsbDevices)
 	return updateUsbRelatedConfig()
 }
 
 func rpcSetUsbDeviceState(device string, enabled bool) error {
+	previous := currentUsbDevices()
 	switch device {
 	case "absoluteMouse":
 		config.UsbDevices.AbsoluteMouse = enabled
 	case "relativeMouse":
 		config.UsbDevices.RelativeMouse = enabled
+	case "absoluteTouch":
+		config.UsbDevices.AbsoluteTouch = enabled
 	case "keyboard":
 		config.UsbDevices.Keyboard = enabled
 	case "massStorage":
@@ -1374,6 +1834,36 @@ func rpcSetUsbDeviceState(device string, enabled bool) error {
 	default:
 		return fmt.Errorf("invalid device: %s", device)
 	}
+	// Turning one pointer mode on turns the others off: the gadget can only
+	// register one of them, and leaving the stale flags enabled would make the
+	// UI report a device that is not actually there.
+	usbgadget.NormalizeInputMode(config.UsbDevices, &previous)
+	gadget.SetGadgetDevices(config.UsbDevices)
+	return updateUsbRelatedConfig()
+}
+
+// rpcSetInputMode switches the single pointer/touch mode in one step. The UI
+// models four modes, but only three gadget functions back them: the pen and the
+// touch screen both ride on the same touch function.
+func rpcSetInputMode(mode string) error {
+	devices := currentUsbDevices()
+	switch mode {
+	case "absolute":
+		devices.AbsoluteMouse = true
+		devices.RelativeMouse = false
+		devices.AbsoluteTouch = false
+	case "relative":
+		devices.AbsoluteMouse = false
+		devices.RelativeMouse = true
+		devices.AbsoluteTouch = false
+	case "digitizer-stylus", "touch-screen":
+		devices.AbsoluteMouse = false
+		devices.RelativeMouse = false
+		devices.AbsoluteTouch = true
+	default:
+		return fmt.Errorf("invalid input mode: %s", mode)
+	}
+	config.UsbDevices = &devices
 	gadget.SetGadgetDevices(config.UsbDevices)
 	return updateUsbRelatedConfig()
 }
@@ -1387,10 +1877,190 @@ func rpcSetKeyboardLayout(layout string) error {
 	if err := SaveConfig(); err != nil {
 		return fmt.Errorf("failed to save config: %w", err)
 	}
+
+	// The language layout only decides which character each key produces. Which
+	// keys exist, and therefore which HID report descriptor the board needs, comes
+	// from the form factor alone, so no layout switch touches the gadget.
 	return nil
 }
 
-func getKeyboardMacros() (interface{}, error) {
+// keyboardFormFactors are the physical key arrangements the on-screen keyboard
+// can mirror. They are separate from the language layout: the same language can
+// be typed on any of them, and the form factor only decides which extra keys
+// (IntlBackslash, yen/ro, IME keys) the keyboard shows.
+//
+// Each entry is a keyboard a user can hold: ABNT2 is the Brazilian board (ISO plus
+// the "/ ?" key) and JIS_MAC is an Apple JIS board, whose usages differ from the
+// Windows one. Pairing one with the matching language layout reproduces it.
+var keyboardFormFactors = map[string]bool{
+	"ANSI":    true,
+	"ISO":     true,
+	"JIS":     true,
+	"JIS_MAC": true,
+	"ABNT2":   true,
+}
+
+func rpcGetKeyboardFormFactor() (string, error) {
+	// Configs written before this setting existed have an empty value. ANSI is both
+	// the default and the shape those configs were rendered with.
+	if !keyboardFormFactors[config.KeyboardFormFactor] {
+		return "ANSI", nil
+	}
+	return config.KeyboardFormFactor, nil
+}
+
+func rpcSetKeyboardFormFactor(formFactor string) error {
+	if !keyboardFormFactors[formFactor] {
+		return fmt.Errorf("invalid keyboard form factor %q, expected ANSI, ISO, JIS, JIS_MAC or ABNT2", formFactor)
+	}
+	previous := config.KeyboardFormFactor
+	config.KeyboardFormFactor = formFactor
+	if err := SaveConfig(); err != nil {
+		return fmt.Errorf("failed to save config: %w", err)
+	}
+
+	// JIS, JIS (Mac) and ABNT2 add keys whose usages sit outside the range the
+	// default HID report descriptor declares, so those arrangements need a
+	// different descriptor. The descriptor is a configfs attribute that is only
+	// read when the keyboard function is bound, so the gadget has to be rebuilt and
+	// the host sees the keyboard re-enumerate. ANSI and ISO share the default
+	// descriptor, and JIS (Mac) shares the JIS one, so the rebuild only happens on
+	// the switches that actually change the descriptor.
+	if usbgadget.ApplyKeyboardReportDescForFormFactor(formFactor) {
+		usbLogger.Info().Str("from", previous).Str("to", formFactor).Msg("form factor changes the HID report descriptor, reinitializing USB gadget")
+		if err := rpcReinitializeUsbGadget(); err != nil {
+			return fmt.Errorf("failed to apply the report descriptor for form factor %q: %w", formFactor, err)
+		}
+	}
+
+	return nil
+}
+
+// keyboardClearStateKeys is the all-released key buffer used to blank the
+// keyboard state.
+var keyboardClearStateKeys = make([]byte, usbgadget.HIDRPCKeyBufferSize)
+
+// isClearKeyStep reports whether a macro step releases every key.
+func isClearKeyStep(step usbgadget.HIDRPCKeyboardMacroStep) bool {
+	return step.Modifier == 0 && bytes.Equal(step.Keys, keyboardClearStateKeys)
+}
+
+var (
+	keyboardMacroTask    *hidMacroTask
+	keyboardMacroLock    sync.Mutex
+	keyboardMacroRunLock sync.Mutex
+)
+
+const keyboardMacroOwner = "web:keyboard-macro"
+
+// rpcDoExecuteKeyboardMacro replays macro steps on the gadget. Each step holds
+// its keys down for Delay milliseconds. Cancellation is honoured between and
+// during steps and always leaves the keyboard released, so a cancelled macro
+// cannot strand a modifier on the remote host.
+func rpcDoExecuteKeyboardMacro(ctx context.Context, macro []usbgadget.HIDRPCKeyboardMacroStep) error {
+	jsonRpcLogger.Debug().Interface("steps", len(macro)).Msg("executing keyboard macro")
+	// Runs while the macro owns the input lease and the execution mutex.
+	defer func() {
+		if err := rpcKeyboardReport(0, keyboardClearStateKeys); err != nil {
+			jsonRpcLogger.Warn().Err(err).Msg("failed to reset keyboard state")
+		}
+	}()
+	renew := time.NewTicker(5 * time.Second)
+	defer renew.Stop()
+
+	for i, step := range macro {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		delay := time.Duration(step.Delay) * time.Millisecond
+
+		release, err := mcp.AcquireInput(keyboardMacroOwner, mcp.DefaultInputHold)
+		if err != nil {
+			return err
+		}
+		release()
+		if err := rpcKeyboardReport(step.Modifier, step.Keys); err != nil {
+			jsonRpcLogger.Warn().Err(err).Msg("failed to execute keyboard macro")
+			return err
+		}
+
+		// Notify the device that the keyboard state is being cleared so the
+		// on-screen keyboard does not keep stale highlights.
+		if isClearKeyStep(step) {
+			if gadget != nil {
+				gadget.UpdateKeysDown(0, keyboardClearStateKeys)
+			}
+		}
+
+		timer := time.NewTimer(delay)
+	wait:
+		for {
+			select {
+			case <-timer.C:
+				break wait
+			case <-renew.C:
+				// Long holds must not outlive the bounded input lease.
+				release, err := mcp.AcquireInput(keyboardMacroOwner, mcp.DefaultInputHold)
+				if err != nil {
+					timer.Stop()
+					return err
+				}
+				release()
+			case <-ctx.Done():
+				timer.Stop()
+				jsonRpcLogger.Debug().Int("step", i).Msg("keyboard macro cancelled during sleep")
+				return ctx.Err()
+			}
+		}
+	}
+
+	return nil
+}
+
+// rpcExecuteKeyboardMacro runs a macro received over HID RPC. The client is told
+// when the macro starts and finishes so it can block concurrent typing.
+func rpcExecuteKeyboardMacro(session *Session, task *hidMacroTask, report usbgadget.HIDRPCKeyboardMacroReport) error {
+	if err := task.ctx.Err(); err != nil {
+		return err
+	}
+	keyboardMacroLock.Lock()
+	if keyboardMacroTask != nil {
+		keyboardMacroTask.cancel()
+	}
+	keyboardMacroTask = task
+	keyboardMacroLock.Unlock()
+
+	// Do not let a replacement write until the previous runner has released keys.
+	keyboardMacroRunLock.Lock()
+	defer keyboardMacroRunLock.Unlock()
+	defer func() {
+		keyboardMacroLock.Lock()
+		if keyboardMacroTask == task {
+			keyboardMacroTask = nil
+		}
+		keyboardMacroLock.Unlock()
+	}()
+	if err := task.ctx.Err(); err != nil {
+		return err
+	}
+	state := usbgadget.HIDRPCKeyboardMacroState{
+		State:   true,
+		IsPaste: report.IsPaste,
+	}
+	session.reportHidRPCKeyboardMacroState(state)
+	defer func() {
+		state.State = false
+		session.reportHidRPCKeyboardMacroState(state)
+	}()
+	release, err := mcp.AcquireInput(keyboardMacroOwner, mcp.DefaultInputHold)
+	if err != nil {
+		return err
+	}
+	defer release()
+	return rpcDoExecuteKeyboardMacro(task.ctx, report.Steps)
+}
+
+func rpcGetKeyboardMacros() (interface{}, error) {
 	macros := make([]KeyboardMacro, len(config.KeyboardMacros))
 	copy(macros, config.KeyboardMacros)
 
@@ -1401,7 +2071,7 @@ type KeyboardMacrosParams struct {
 	Macros []interface{} `json:"macros"`
 }
 
-func setKeyboardMacros(params KeyboardMacrosParams) (interface{}, error) {
+func rpcSetKeyboardMacros(params KeyboardMacrosParams) (interface{}, error) {
 	if params.Macros == nil {
 		return nil, fmt.Errorf("missing or invalid macros parameter")
 	}
@@ -1511,6 +2181,8 @@ func rpcSetApiKey(apiKey string) error {
 	if err := SaveConfig(); err != nil {
 		return fmt.Errorf("failed to save config: %w", err)
 	}
+	// publish to the running MCP server, otherwise the new key only works after a restart
+	mcp.ApplyAPIKey(apiKey)
 	return nil
 }
 
@@ -1523,6 +2195,7 @@ func rpcGenerateApiKey() (string, error) {
 	if err := SaveConfig(); err != nil {
 		return "", fmt.Errorf("failed to save config: %w", err)
 	}
+	mcp.ApplyAPIKey(key)
 	return key, nil
 }
 
@@ -1543,38 +2216,35 @@ func rpcGetIOSettings() (IOSettings, error) {
 
 func rpcSetIOSettings(settings IOSettings) error {
 	LoadConfig()
-	// IO0: GPIO58 IO1: GPIO59
-	_ = setGPIOValue(58, settings.IO0Status)
-	_ = setGPIOValue(59, settings.IO1Status)
+	return hwBox.SetIOStates(settings.IO0Status, settings.IO1Status, func() error {
+		configLock.Lock()
+		defer configLock.Unlock()
 
-	config.IO0Status = settings.IO0Status
-	config.IO1Status = settings.IO1Status
-	if err := SaveConfig(); err != nil {
-		return fmt.Errorf("failed to save config: %w", err)
-	}
-
-	return nil
+		config.IO0Status = settings.IO0Status
+		config.IO1Status = settings.IO1Status
+		if err := saveConfigLocked(); err != nil {
+			return fmt.Errorf("failed to save config: %w", err)
+		}
+		return nil
+	})
 }
 
 func rpcSetIOStatus(ioName string, status bool) error {
-	var pin int
+	var line int
 	if ioName == "power" {
-		pin = 58
+		line = hw.IOPower
 	} else if ioName == "reset" {
-		pin = 59
+		line = hw.IOReset
 	} else {
 		return fmt.Errorf("unknown IO name: %s", ioName)
 	}
 
-	if err := setGPIOValue(pin, status); err != nil {
-		return fmt.Errorf("failed to set GPIO value: %v", err)
-	}
-	return nil
+	return hwBox.SetIOOutput(line, status)
 }
 
 func rpcTriggerPower() error {
 	go func() {
-		if err := pulseGPIO(58, 2*time.Second); err != nil {
+		if err := hwBox.PulseIO(hw.IOPower, 2*time.Second); err != nil {
 			logger.Error().Err(err).Msg("Failed to trigger power pulse")
 		}
 	}()
@@ -1583,7 +2253,7 @@ func rpcTriggerPower() error {
 
 func rpcTriggerReset() error {
 	go func() {
-		if err := pulseGPIO(59, 2*time.Second); err != nil {
+		if err := hwBox.PulseIO(hw.IOReset, 2*time.Second); err != nil {
 			logger.Error().Err(err).Msg("Failed to trigger reset pulse")
 		}
 	}()
@@ -1591,22 +2261,19 @@ func rpcTriggerReset() error {
 }
 
 func rpcResetIOInput() error {
-	if err := resetIOInput(); err != nil {
-		return err
-	}
-	return nil
+	return hwBox.ResetIOInput()
 }
 
 func rpcGetIOInputStatus() (map[string]bool, error) {
 	// IO2: GPIO0 - Power LED
 	// IO3: GPIO1 - HDD LED
-	powerLed, err := getGPIOValue(0)
+	powerLed, err := hwBox.ReadIOInput(hw.IOLedPower)
 	if err != nil {
 		logger.Error().Err(err).Msg("Failed to read Power LED status")
 		// Don't return error, just default to false
 	}
 
-	hddLed, err := getGPIOValue(1)
+	hddLed, err := hwBox.ReadIOInput(hw.IOLedHDD)
 	if err != nil {
 		logger.Error().Err(err).Msg("Failed to read HDD LED status")
 		// Don't return error, just default to false
@@ -1639,7 +2306,7 @@ func rpcSetAudioMode(mode string) error {
 }
 
 func rpcSetLedGreenMode(mode string) error {
-	err := setLedMode(ledGreenPath, mode)
+	err := hwBox.SetLED(hw.LEDGreen, mode)
 	if err != nil {
 		return err
 	}
@@ -1652,7 +2319,7 @@ func rpcSetLedGreenMode(mode string) error {
 }
 
 func rpcSetLedYellowMode(mode string) error {
-	err := setLedMode(ledYellowPath, mode)
+	err := hwBox.SetLED(hw.LEDYellow, mode)
 	if err != nil {
 		return err
 	}
@@ -1677,6 +2344,10 @@ func rpcGetAutoMountImage() (*AutoMountImageConfig, error) {
 
 func rpcSetAutoMountImage(filename string, source string) error {
 	if filename == "" {
+		// Disabling auto-mount must also drop the persisted virtual media entry for
+		// the same image, otherwise remountPersistedVirtualMediaState brings it back
+		// on the next boot.
+		clearPersistedAutoMountState(config.AutoMountImage, config.PersistedVirtualMediaState)
 		config.AutoMountImage = nil
 	} else {
 		if source != "kvm" && source != "sd" {
@@ -1693,9 +2364,9 @@ func rpcSetAutoMountImage(filename string, source string) error {
 	return nil
 }
 
-func rpcGetFirewallConfig() (FirewallConfig, error) {
+func rpcGetFirewallConfig() (firewall.FirewallConfig, error) {
 	LoadConfig()
-	if systemCfg, err := ReadFirewallConfigFromSystem(); err == nil && systemCfg != nil {
+	if systemCfg, err := firewall.ReadFirewallConfigFromSystem(); err == nil && systemCfg != nil {
 		return *systemCfg, nil
 	}
 	if config.Firewall == nil {
@@ -1704,11 +2375,11 @@ func rpcGetFirewallConfig() (FirewallConfig, error) {
 	return *config.Firewall, nil
 }
 
-func rpcSetFirewallConfig(firewallCfg FirewallConfig) error {
+func rpcSetFirewallConfig(firewallCfg firewall.FirewallConfig) error {
 	LoadConfig()
 	managedCfg := firewallCfg
 	managedCfg.PortForwards = filterManagedPortForwards(firewallCfg.PortForwards)
-	if err := ApplyFirewallConfig(&managedCfg); err != nil {
+	if err := firewall.ApplyFirewallConfig(&managedCfg); err != nil {
 		return err
 	}
 	config.Firewall = &managedCfg
@@ -1718,8 +2389,8 @@ func rpcSetFirewallConfig(firewallCfg FirewallConfig) error {
 	return nil
 }
 
-func filterManagedPortForwards(in []FirewallPortRule) []FirewallPortRule {
-	out := make([]FirewallPortRule, 0, len(in))
+func filterManagedPortForwards(in []firewall.FirewallPortRule) []firewall.FirewallPortRule {
+	out := make([]firewall.FirewallPortRule, 0, len(in))
 	for _, r := range in {
 		if r.Managed != nil && !*r.Managed {
 			continue
@@ -1732,8 +2403,6 @@ func filterManagedPortForwards(in []FirewallPortRule) []FirewallPortRule {
 func rpcConfirmOtherSession() (bool, error) {
 	return true, nil
 }
-
-const jpegScreenshotPath = "/userdata/picokvm/screenshot/kvm_screenshot.jpg"
 
 // StartJpegCapture starts continuous JPEG capture mode.
 func StartJpegCapture() error {
@@ -1753,242 +2422,452 @@ func StopJpegCapture() error {
 	return nil
 }
 
+const (
+	snapshotReadyTimeout = 3 * time.Second
+	snapshotAttempts     = 2
+	snapshotPollAttempts = 8
+	snapshotPollInterval = 250 * time.Millisecond
+	snapshotStreamLinger = 15 * time.Second
+)
+
+var (
+	snapshotStreamMu    sync.Mutex
+	snapshotStreamSubID string
+	snapshotStreamTimer *time.Timer
+)
+
+// ensureSnapshotStream makes sure the native encoder is running. It is only started
+// while a video consumer is attached (main.go onFirstSubscribe/onLastUnsubscribe,
+// webrtc.go onFirstSessionConnected), so with no WebUI open it stays idle and the
+// native app answers "snapshot failed". Subscribing starts it, and the first frame
+// confirms the encoder is actually producing data.
+func ensureSnapshotStream() error {
+	snapshotStreamMu.Lock()
+	defer snapshotStreamMu.Unlock()
+
+	if snapshotStreamSubID != "" {
+		// a previous capture already started the stream, just extend its linger
+		if snapshotStreamTimer != nil {
+			snapshotStreamTimer.Reset(snapshotStreamLinger)
+		}
+		return nil
+	}
+
+	subID, frames := videoBroadcaster.Subscribe()
+	snapshotStreamSubID = subID
+
+	// Drain the subscription for its whole lifetime. Every subscriber gets a 1MB
+	// pooled buffer per frame (maxFrameSize = 1920*1080/2) and the channel holds up
+	// to 200 of them, so a subscriber that stops reading pins ~200MB and the device
+	// runs out of memory. Draining keeps the channel empty and returns buffers to the
+	// pool.
+	firstFrame := make(chan struct{}, 1)
+	go func() {
+		for frame := range frames {
+			frame.Release()
+			select {
+			case firstFrame <- struct{}{}:
+			default:
+			}
+		}
+	}()
+
+	select {
+	case <-firstFrame:
+		return nil
+	case <-time.After(snapshotReadyTimeout):
+		return fmt.Errorf("no video frame received within %s", snapshotReadyTimeout)
+	}
+}
+
+// releaseSnapshotStream keeps the stream alive for a linger period so back-to-back
+// captures do not restart the native encoder each time.
+func releaseSnapshotStream() {
+	snapshotStreamMu.Lock()
+	defer snapshotStreamMu.Unlock()
+
+	if snapshotStreamSubID == "" {
+		return
+	}
+
+	if snapshotStreamTimer == nil {
+		snapshotStreamTimer = time.AfterFunc(snapshotStreamLinger, stopSnapshotStream)
+		return
+	}
+
+	snapshotStreamTimer.Reset(snapshotStreamLinger)
+}
+
+// stopSnapshotStream drops the snapshot subscription; the broadcaster then stops the
+// native stream unless somebody else is still watching.
+func stopSnapshotStream() {
+	snapshotStreamMu.Lock()
+	subID := snapshotStreamSubID
+	snapshotStreamSubID = ""
+	snapshotStreamMu.Unlock()
+
+	if subID != "" {
+		videoBroadcaster.Unsubscribe(subID)
+	}
+}
+
+func readSnapshotFile() ([]byte, error) {
+	data, err := os.ReadFile(snapshotSpoolPath)
+	if err != nil {
+		return nil, err
+	}
+	if len(data) == 0 {
+		return nil, fmt.Errorf("snapshot file is empty")
+	}
+	return data, nil
+}
+
+// takeSnapshot triggers one JPEG capture and reads the encoded file.
+func takeSnapshot() ([]byte, error) {
+	os.Remove(snapshotSpoolPath)
+
+	// drain stale signals before triggering: a report from the previous attempt
+	// describes the previous request, not this one.
+	select {
+	case <-jpegReadyCh:
+	default:
+	}
+	select {
+	case <-jpegFailedCh:
+	default:
+	}
+
+	if _, err := CallCtrlAction("jpeg_take_snapshot", nil); err != nil {
+		logger.Error().Err(err).Msg("jpeg_take_snapshot failed")
+		return nil, fmt.Errorf("failed to trigger JPEG capture: %w", err)
+	}
+
+	// wait for the jpeg_ready event from native, fall back to polling on timeout
+	select {
+	case <-jpegReadyCh:
+		if data, err := readSnapshotFile(); err == nil {
+			logger.Info().Int("size", len(data)).Msg("JPEG captured successfully")
+			return data, nil
+		} else {
+			logger.Warn().Err(err).Msg("jpeg_ready received but snapshot file not readable")
+		}
+	case reason := <-jpegFailedCh:
+		logger.Warn().Str("reason", reason).Msg("native reported the snapshot cannot complete")
+		return nil, fmt.Errorf("native snapshot failed: %s", reason)
+	case <-time.After(snapshotReadyTimeout):
+		logger.Warn().Msg("jpeg_ready event not received, falling back to polling")
+	}
+
+	for i := 0; i < snapshotPollAttempts; i++ {
+		if data, err := readSnapshotFile(); err == nil {
+			logger.Info().Int("size", len(data)).Msg("JPEG captured (fallback polling)")
+			return data, nil
+		}
+		time.Sleep(snapshotPollInterval)
+	}
+
+	// Name both halves of the failure: the missing ready event is what
+	// distinguishes a mute native encoder from an unreadable spool file.
+	return nil, fmt.Errorf("native encoder produced no JPEG within %s: no jpeg_ready event and %s is missing",
+		snapshotReadyTimeout+time.Duration(snapshotPollAttempts)*snapshotPollInterval, snapshotSpoolPath)
+}
+
 // captureScreenshot captures a JPEG screenshot using hardware encoder.
+// It is serialized: the native encoder owns a single spool file.
 func captureScreenshot(format string) ([]byte, error) {
 	if format != "jpeg" && format != "jpg" {
 		return nil, fmt.Errorf("only JPEG format is supported")
 	}
 
+	snapshotMu.Lock()
+	defer snapshotMu.Unlock()
+
 	logger.Info().Msg("triggering JPEG snapshot via jpeg_take_snapshot")
 
-	if err := os.MkdirAll("/userdata/picokvm/screenshot", 0o755); err != nil {
+	if err := os.MkdirAll(snapshotDir, 0o755); err != nil {
 		logger.Warn().Err(err).Msg("failed to create screenshot directory")
 	}
 
-	os.Remove(jpegScreenshotPath)
-
-	// drain any stale signal before triggering
-	select {
-	case <-jpegReadyCh:
-	default:
+	// The native encoder only runs while a video consumer is attached, so a
+	// failure here is the usual reason there is nothing to capture. Keep going
+	// anyway (polling may still find a file), but carry the cause into the final
+	// error instead of reporting the symptom as the diagnosis.
+	streamErr := ensureSnapshotStream()
+	if streamErr != nil {
+		logger.Warn().Err(streamErr).Msg("snapshot stream not ready, trying snapshot anyway")
 	}
+	defer releaseSnapshotStream()
 
-	_, err := CallCtrlAction("jpeg_take_snapshot", nil)
-	if err != nil {
-		logger.Error().Err(err).Msg("jpeg_take_snapshot failed")
-		return nil, fmt.Errorf("failed to trigger JPEG capture: %w", err)
-	}
-
-	// wait for jpeg_ready event from native, fall back to polling on timeout
-	timeout := time.NewTimer(2 * time.Second)
-	defer timeout.Stop()
-	select {
-	case <-jpegReadyCh:
-	case <-timeout.C:
-		logger.Warn().Msg("jpeg_ready event not received within 2s, falling back to polling")
-		for i := 0; i < 5; i++ {
-			if data, err := os.ReadFile(jpegScreenshotPath); err == nil && len(data) > 0 {
-				logger.Info().Int("size", len(data)).Msg("JPEG captured (fallback polling)")
-				return data, nil
-			}
-			time.Sleep(200 * time.Millisecond)
+	var lastErr error
+	for attempt := 1; attempt <= snapshotAttempts; attempt++ {
+		data, err := takeSnapshot()
+		if err == nil {
+			return data, nil
 		}
-		return nil, fmt.Errorf("JPEG file not found at %s", jpegScreenshotPath)
+		lastErr = err
+		logger.Warn().Err(err).Int("attempt", attempt).Msg("snapshot attempt failed")
+		if attempt < snapshotAttempts {
+			time.Sleep(500 * time.Millisecond)
+		}
 	}
 
-	data, err := os.ReadFile(jpegScreenshotPath)
-	if err != nil || len(data) == 0 {
-		return nil, fmt.Errorf("JPEG file not readable after jpeg_ready event: %w", err)
+	if streamErr != nil {
+		return nil, fmt.Errorf("%w (video stream not ready: %v)", lastErr, streamErr)
 	}
-	logger.Info().Int("size", len(data)).Msg("JPEG captured successfully")
-	return data, nil
+	return nil, lastErr
+}
+
+// VPN tool management. The vpntool package only knows about installs and
+// versions; these wrappers give the methods the rpc prefix every other entry in
+// rpcHandlers uses.
+func rpcGetVpnToolSystemInfo() (vpntool.VpnToolSystemInfo, error) {
+	return vpntool.SystemInfo()
+}
+
+func rpcGetVpnToolStatus(tool string) (vpntool.VpnToolStatus, error) {
+	return vpntool.Status(tool)
+}
+
+func rpcListVpnToolReleases(tool string) ([]vpntool.VpnToolRelease, error) {
+	return vpntool.ListReleases(tool)
+}
+
+func rpcInstallVpnTool(tool, version, assetName, downloadURL string) error {
+	return vpntool.Install(tool, version, assetName, downloadURL)
+}
+
+func rpcStartVpnToolInstall(tool, version, assetName, downloadURL string) error {
+	return vpntool.StartInstall(tool, version, assetName, downloadURL)
+}
+
+func rpcGetVpnToolInstallTask(tool string) (vpntool.VpnToolInstallTask, error) {
+	return vpntool.InstallTask(tool)
+}
+
+func rpcUseVpnToolVersion(tool, version string) error {
+	return vpntool.UseVersion(tool, version)
+}
+
+func rpcUninstallVpnToolVersion(tool, version string) error {
+	return vpntool.UninstallVersion(tool, version)
+}
+
+// rpcGetSystemStats reports the current monitor sample of the board.
+func rpcGetSystemStats() (hw.SystemStats, error) {
+	return hwBox.Stats()
 }
 
 var rpcHandlers = map[string]RPCHandler{
-	"ping":                      {Func: rpcPing},
-	"reboot":                    {Func: rpcReboot, Params: []string{"force"}},
-	"getDeviceID":               {Func: rpcGetDeviceID},
-	"getNetworkState":           {Func: rpcGetNetworkState},
-	"getNetworkSettings":        {Func: rpcGetNetworkSettings},
-	"setNetworkSettings":        {Func: rpcSetNetworkSettings, Params: []string{"settings"}},
-	"setEthernetMacAddress":     {Func: rpcSetEthernetMacAddress, Params: []string{"macAddress"}},
-	"renewDHCPLease":            {Func: rpcRenewDHCPLease},
-	"requestDHCPAddress":        {Func: rpcRequestDHCPAddress, Params: []string{"ip"}},
-	"keyboardReport":            {Func: rpcKeyboardReport, Params: []string{"modifier", "keys"}},
-	"getKeyboardLedState":       {Func: rpcGetKeyboardLedState},
-	"absMouseReport":            {Func: rpcAbsMouseReport, Params: []string{"x", "y", "buttons"}},
-	"relMouseReport":            {Func: rpcRelMouseReport, Params: []string{"dx", "dy", "buttons"}},
-	"wheelReport":               {Func: rpcWheelReport, Params: []string{"wheelY", "mouseMode"}},
-	"getVideoState":             {Func: rpcGetVideoState},
-	"getUSBState":               {Func: rpcGetUSBState},
-	"reinitializeUsbGadget":     {Func: rpcReinitializeUsbGadget},
-	"reinitializeUsbGadgetSoft": {Func: rpcReinitializeUsbGadgetSoft},
-	"unmountImage":              {Func: rpcUnmountImage},
-	"rpcMountBuiltInImage":      {Func: rpcMountBuiltInImage, Params: []string{"filename"}},
-	"setJigglerState":           {Func: rpcSetJigglerState, Params: []string{"enabled"}},
-	"getJigglerState":           {Func: rpcGetJigglerState},
-	"sendUsbWakeupSignal":       {Func: rpcSendUsbWakeupSignal},
-	"sendWOLMagicPacket":        {Func: rpcSendWOLMagicPacket, Params: []string{"macAddress"}},
-	"getStreamQualityFactor":    {Func: rpcGetStreamQualityFactor},
-	"setStreamQualityFactor":    {Func: rpcSetStreamQualityFactor, Params: []string{"factor"}},
-	"getEDID":                   {Func: rpcGetEDID},
-	"setEDID":                   {Func: rpcSetEDID, Params: []string{"edid"}},
-	"setForceHpd":               {Func: rpcSetForceHpd, Params: []string{"forceHpd"}},
-	"getForceHpd":               {Func: rpcGetForceHpd},
-	"getLocalUpdateStatus":      {Func: rpcGetLocalUpdateStatus},
-	"getUpdateStatus":           {Func: rpcGetUpdateStatus},
-	"getSelfSignatureStatus":    {Func: rpcGetSelfSignatureStatus},
-	"tryUpdate":                 {Func: rpcTryUpdate},
-	"updateSignatures":          {Func: rpcUpdateSignatures},
-	"getCustomUpdateBaseURL":    {Func: rpcGetCustomUpdateBaseURL},
-	"setCustomUpdateBaseURL":    {Func: rpcSetCustomUpdateBaseURL, Params: []string{"baseURL"}},
-	"getUpdateDownloadProxy":    {Func: rpcGetUpdateDownloadProxy},
-	"setUpdateDownloadProxy":    {Func: rpcSetUpdateDownloadProxy, Params: []string{"proxy"}},
-	"getDevModeState":           {Func: rpcGetDevModeState},
-	"getSSHKeyState":            {Func: rpcGetSSHKeyState},
-	"setSSHKeyState":            {Func: rpcSetSSHKeyState, Params: []string{"sshKey"}},
-	"getApiKey":                 {Func: rpcGetApiKey},
-	"setApiKey":                 {Func: rpcSetApiKey, Params: []string{"apiKey"}},
-	"generateApiKey":            {Func: rpcGenerateApiKey},
-	"getTLSState":               {Func: rpcGetTLSState},
-	"setTLSState":               {Func: rpcSetTLSState, Params: []string{"state"}},
-	"setMassStorageMode":        {Func: rpcSetMassStorageMode, Params: []string{"mode"}},
-	"getMassStorageMode":        {Func: rpcGetMassStorageMode},
-	"isUpdatePending":           {Func: rpcIsUpdatePending},
-	"getUsbEmulationState":      {Func: rpcGetUsbEmulationState},
-	"setUsbEmulationState":      {Func: rpcSetUsbEmulationState, Params: []string{"enabled"}},
-	"getUsbEnhancedDetection":   {Func: rpcGetUsbEnhancedDetection},
-	"setUsbEnhancedDetection":   {Func: rpcSetUsbEnhancedDetection, Params: []string{"enabled"}},
-	"getUsbConfig":              {Func: rpcGetUsbConfig},
-	"setUsbConfig":              {Func: rpcSetUsbConfig, Params: []string{"usbConfig"}},
-	"checkMountUrl":             {Func: rpcCheckMountUrl, Params: []string{"url"}},
-	"getVirtualMediaState":      {Func: rpcGetVirtualMediaState},
-	"getStorageSpace":           {Func: rpcGetStorageSpace},
-	"getSDStorageSpace":         {Func: rpcGetSDStorageSpace},
-	"resetSDStorage":            {Func: rpcResetSDStorage},
-	"mountSDStorage":            {Func: rpcMountSDStorage},
-	"unmountSDStorage":          {Func: rpcUnmountSDStorage},
-	"formatSDStorage":           {Func: rpcFormatSDStorage, Params: []string{"confirm", "fsType"}},
-	"mountWithHTTP":             {Func: rpcMountWithHTTP, Params: []string{"url", "mode"}},
-	"mountWithWebRTC":           {Func: rpcMountWithWebRTC, Params: []string{"filename", "size", "mode"}},
-	"mountWithStorage":          {Func: rpcMountWithStorage, Params: []string{"filename", "mode"}},
-	"mountWithSDStorage":        {Func: rpcMountWithSDStorage, Params: []string{"filename", "mode"}},
-	"setAutoMountImage":         {Func: rpcSetAutoMountImage, Params: []string{"filename", "source"}},
-	"getAutoMountImage":         {Func: rpcGetAutoMountImage},
-	"confirmOtherSession":       {Func: rpcConfirmOtherSession},
-	"listStorageFiles":          {Func: rpcListStorageFiles},
-	"deleteStorageFile":         {Func: rpcDeleteStorageFile, Params: []string{"filename"}},
-	"startStorageFileUpload":    {Func: rpcStartStorageFileUpload, Params: []string{"filename", "size"}},
-	"listSDStorageFiles":        {Func: rpcListSDStorageFiles},
-	"deleteSDStorageFile":       {Func: rpcDeleteSDStorageFile, Params: []string{"filename"}},
-	"startSDStorageFileUpload":  {Func: rpcStartSDStorageFileUpload, Params: []string{"filename", "size"}},
-	"getWakeOnLanDevices":       {Func: rpcGetWakeOnLanDevices},
-	"setWakeOnLanDevices":       {Func: rpcSetWakeOnLanDevices, Params: []string{"params"}},
-	"resetConfig":               {Func: rpcResetConfig},
-	"getConfigRaw":              {Func: rpcGetConfigRaw},
-	"setConfigRaw":              {Func: rpcSetConfigRaw, Params: []string{"configStr"}},
-	"getRtcServersConfig":       {Func: rpcGetRtcServersConfig},
-	"setStunServer":             {Func: rpcSetStunServer, Params: []string{"stun"}},
-	"setTurnServers":            {Func: rpcSetTurnServers, Params: []string{"params"}},
-	"getIceServers":             {Func: rpcGetIceServers},
-	"setDisplayRotation":        {Func: rpcSetDisplayRotation, Params: []string{"params"}},
-	"getDisplayRotation":        {Func: rpcGetDisplayRotation},
-	"setBacklightSettings":      {Func: rpcSetBacklightSettings, Params: []string{"params"}},
-	"getBacklightSettings":      {Func: rpcGetBacklightSettings},
-	"setTimeZone":               {Func: rpcSetTimeZone, Params: []string{"timeZone"}},
-	"getTimeZone":               {Func: rpcGetTimeZone},
-	"setLedGreenMode":           {Func: rpcSetLedGreenMode, Params: []string{"mode"}},
-	"setLedYellowMode":          {Func: rpcSetLedYellowMode, Params: []string{"mode"}},
-	"getLedGreenMode":           {Func: rpcGetLedGreenMode},
-	"getLedYellowMode":          {Func: rpcGetLedYellowMode},
-	"getActiveExtension":        {Func: rpcGetActiveExtension},
-	"setActiveExtension":        {Func: rpcSetActiveExtension, Params: []string{"extensionId"}},
-	"getSerialSettings":         {Func: rpcGetSerialSettings},
-	"setSerialSettings":         {Func: rpcSetSerialSettings, Params: []string{"settings"}},
-	"connectSerial":             {Func: rpcConnectSerial},
-	"disconnectSerial":          {Func: rpcDisconnectSerial},
-	"getUsbDevices":             {Func: rpcGetUsbDevices},
-	"setUsbDevices":             {Func: rpcSetUsbDevices, Params: []string{"devices"}},
-	"setUsbDeviceState":         {Func: rpcSetUsbDeviceState, Params: []string{"device", "enabled"}},
-	"getKeyboardLayout":         {Func: rpcGetKeyboardLayout},
-	"setKeyboardLayout":         {Func: rpcSetKeyboardLayout, Params: []string{"layout"}},
-	"getKeyboardMacros":         {Func: getKeyboardMacros},
-	"setKeyboardMacros":         {Func: setKeyboardMacros, Params: []string{"params"}},
-	"getLocalLoopbackOnly":      {Func: rpcGetLocalLoopbackOnly},
-	"setLocalLoopbackOnly":      {Func: rpcSetLocalLoopbackOnly, Params: []string{"enabled"}},
-	"getIOSettings":             {Func: rpcGetIOSettings},
-	"setIOSettings":             {Func: rpcSetIOSettings, Params: []string{"settings"}},
-	"triggerPower":              {Func: rpcTriggerPower},
-	"triggerReset":              {Func: rpcTriggerReset},
-	"setIOStatus":               {Func: rpcSetIOStatus, Params: []string{"ioName", "status"}},
-	"getIOInputStatus":          {Func: rpcGetIOInputStatus},
-	"resetIOInput":              {Func: rpcResetIOInput},
-	"getSDMountStatus":          {Func: rpcGetSDMountStatus},
-	"loginTailScale":            {Func: rpcLoginTailScale, Params: []string{"xEdge"}},
-	"logoutTailScale":           {Func: rpcLogoutTailScale},
-	"cancelTailScale":           {Func: rpcCancelTailScale},
-	"getTailScaleSettings":      {Func: rpcGetTailScaleSettings},
-	"loginZeroTier":             {Func: rpcLoginZeroTier, Params: []string{"networkID"}},
-	"logoutZeroTier":            {Func: rpcLogoutZeroTier, Params: []string{"networkID"}},
-	"getZeroTierSettings":       {Func: rpcGetZeroTierSettings},
-	"setUpdateSource":           {Func: rpcSetUpdateSource, Params: []string{"source"}},
-	"getAudioMode":              {Func: rpcGetAudioMode},
-	"setAudioMode":              {Func: rpcSetAudioMode, Params: []string{"mode"}},
-	"startFrpc":                 {Func: rpcStartFrpc, Params: []string{"frpcToml"}},
-	"stopFrpc":                  {Func: rpcStopFrpc},
-	"getFrpcStatus":             {Func: rpcGetFrpcStatus},
-	"getFrpcToml":               {Func: rpcGetFrpcToml},
-	"getFrpcLog":                {Func: rpcGetFrpcLog},
-	"startEasyTier":             {Func: rpcStartEasyTier, Params: []string{"name", "secret", "node"}},
-	"stopEasyTier":              {Func: rpcStopEasyTier},
-	"getEasyTierStatus":         {Func: rpcGetEasyTierStatus},
-	"getEasyTierConfig":         {Func: rpcGetEasyTierConfig},
-	"getEasyTierLog":            {Func: rpcGetEasyTierLog},
-	"startVnt":                  {Func: rpcStartVnt, Params: []string{"config_mode", "token", "device_id", "name", "server_addr", "config_file", "model", "password"}},
-	"stopVnt":                   {Func: rpcStopVnt},
-	"getVntStatus":              {Func: rpcGetVntStatus},
-	"getVntConfig":              {Func: rpcGetVntConfig},
-	"getVntConfigFile":          {Func: rpcGetVntConfigFile},
-	"getVntLog":                 {Func: rpcGetVntLog},
-	"getVntInfo":                {Func: rpcGetVntInfo},
-	"getEasyTierNodeInfo":       {Func: rpcGetEasyTierNodeInfo},
-	"startCloudflared":          {Func: rpcStartCloudflared, Params: []string{"token"}},
-	"stopCloudflared":           {Func: rpcStopCloudflared},
-	"getCloudflaredStatus":      {Func: rpcGetCloudflaredStatus},
-	"getCloudflaredLog":         {Func: rpcGetCloudflaredLog},
-	"getVpnToolSystemInfo":      {Func: rpcGetVpnToolSystemInfo},
-	"getVpnToolStatus":          {Func: rpcGetVpnToolStatus, Params: []string{"tool"}},
-	"listVpnToolReleases":       {Func: rpcListVpnToolReleases, Params: []string{"tool"}},
-	"installVpnTool":            {Func: rpcInstallVpnTool, Params: []string{"tool", "version", "assetName", "downloadURL"}},
-	"startVpnToolInstall":       {Func: rpcStartVpnToolInstall, Params: []string{"tool", "version", "assetName", "downloadURL"}},
-	"getVpnToolInstallTask":     {Func: rpcGetVpnToolInstallTask, Params: []string{"tool"}},
-	"useVpnToolVersion":         {Func: rpcUseVpnToolVersion, Params: []string{"tool", "version"}},
-	"uninstallVpnToolVersion":   {Func: rpcUninstallVpnToolVersion, Params: []string{"tool", "version"}},
-	"getStreamEncodecType":      {Func: rpcGetStreamEncodecType},
-	"setStreamEncodecType":      {Func: rpcSetStreamEncodecType, Params: []string{"encodecType"}},
-	"setVideoRc":                {Func: rpcSetVideoRc, Params: []string{"params"}},
-	"getVideoRc":                {Func: rpcGetVideoRc},
-	"setNpuAppStatus":           {Func: rpcSetNpuAppStatus, Params: []string{"enable"}},
-	"getNpuAppStatus":           {Func: rpcGetNpuAppStatus},
-	"startWireguard":            {Func: rpcStartWireguard, Params: []string{"configFile"}},
-	"stopWireguard":             {Func: rpcStopWireguard},
-	"getWireguardStatus":        {Func: rpcGetWireguardStatus},
-	"getWireguardConfig":        {Func: rpcGetWireguardConfig},
-	"getWireguardLog":           {Func: rpcGetWireguardLog},
-	"getWireguardInfo":          {Func: rpcGetWireguardInfo},
-	"getFirewallConfig":         {Func: rpcGetFirewallConfig},
-	"setFirewallConfig":         {Func: rpcSetFirewallConfig, Params: []string{"config"}},
-	"getBootStorageType":        {Func: rpcGetBootStorageType},
-	"getLocalPackageInfo":       {Func: rpcGetLocalPackageInfo},
-	"clearLocalPackage":         {Func: rpcClearLocalPackage},
-	"getNetbirdStatus":          {Func: rpcGetNetbirdStatus},
-	"startNetbird":              {Func: rpcStartNetbird},
-	"stopNetbird":               {Func: rpcStopNetbird},
-	"netbirdUp":                 {Func: rpcNetbirdUp, Params: []string{"managementUrl"}},
-	"netbirdDown":               {Func: rpcNetbirdDown},
-	"getNetbirdLog":             {Func: rpcGetNetbirdLog},
-	"getNetbirdVersion":         {Func: rpcGetNetbirdVersion},
-	"getNetbirdUpLog":           {Func: rpcGetNetbirdUpLog},
-	"getNetbirdStatusText":      {Func: rpcGetNetbirdStatusText},
-	"getVpnAutoStartStatus":     {Func: rpcGetVpnAutoStartStatus},
+	"ping":                     {Func: rpcPing},
+	"reboot":                   {Func: rpcReboot, Params: []string{"force"}},
+	"getDeviceID":              {Func: rpcGetDeviceID},
+	"getNetworkState":          {Func: rpcGetNetworkState},
+	"getNetworkSettings":       {Func: rpcGetNetworkSettings},
+	"setNetworkSettings":       {Func: rpcSetNetworkSettings, Params: []string{"settings"}},
+	"getTimeSyncServers":       {Func: rpcGetTimeSyncServers},
+	"setEthernetMacAddress":    {Func: rpcSetEthernetMacAddress, Params: []string{"macAddress"}},
+	"renewDHCPLease":           {Func: rpcRenewDHCPLease},
+	"requestDHCPAddress":       {Func: rpcRequestDHCPAddress, Params: []string{"ip"}},
+	"keyboardReport":           {Func: rpcKeyboardReport, Params: []string{"modifier", "keys"}},
+	"keypressReport":           {Func: rpcKeypressReport, Params: []string{"key", "press"}},
+	"keypressKeepAlive":        {Func: rpcKeypressKeepAlive},
+	"getKeyboardLedState":      {Func: rpcGetKeyboardLedState},
+	"absMouseReport":           {Func: rpcAbsMouseReport, Params: []string{"x", "y", "buttons"}},
+	"relMouseReport":           {Func: rpcRelMouseReport, Params: []string{"dx", "dy", "buttons"}},
+	"wheelReport":              {Func: rpcWheelReport, Params: []string{"wheelY", "wheelX"}},
+	"getVideoState":            {Func: rpcGetVideoState},
+	"getUSBState":              {Func: rpcGetUSBState},
+	"reinitializeUsbGadget":    {Func: rpcReinitializeUsbGadgetManually},
+	"unmountImage":             {Func: rpcUnmountImage},
+	"rpcMountBuiltInImage":     {Func: rpcMountBuiltInImage, Params: []string{"filename"}},
+	"setJigglerState":          {Func: rpcSetJigglerState, Params: []string{"enabled"}},
+	"getJigglerState":          {Func: rpcGetJigglerState},
+	"sendUsbWakeupSignal":      {Func: rpcSendUsbWakeupSignal},
+	"sendWOLMagicPacket":       {Func: rpcSendWOLMagicPacket, Params: []string{"macAddress"}},
+	"getStreamQualityFactor":   {Func: rpcGetStreamQualityFactor},
+	"setStreamQualityFactor":   {Func: rpcSetStreamQualityFactor, Params: []string{"factor"}},
+	"getEDID":                  {Func: rpcGetEDID},
+	"getDefaultEDID":           {Func: rpcGetDefaultEDID},
+	"setEDID":                  {Func: rpcSetEDID, Params: []string{"edid"}},
+	"setForceHpd":              {Func: rpcSetForceHpd, Params: []string{"forceHpd"}},
+	"getForceHpd":              {Func: rpcGetForceHpd},
+	"reconnectHdmi":            {Func: rpcReconnectHdmi},
+	"getLocalUpdateStatus":     {Func: rpcGetLocalUpdateStatus},
+	"getUpdateStatus":          {Func: rpcGetUpdateStatus},
+	"getSelfSignatureStatus":   {Func: rpcGetSelfSignatureStatus},
+	"tryUpdate":                {Func: rpcTryUpdate},
+	"updateSignatures":         {Func: rpcUpdateSignatures},
+	"getCustomUpdateBaseURL":   {Func: rpcGetCustomUpdateBaseURL},
+	"setCustomUpdateBaseURL":   {Func: rpcSetCustomUpdateBaseURL, Params: []string{"baseURL"}},
+	"getUpdateDownloadProxy":   {Func: rpcGetUpdateDownloadProxy},
+	"setUpdateDownloadProxy":   {Func: rpcSetUpdateDownloadProxy, Params: []string{"proxy"}},
+	"getMobileVirtualMouse":    {Func: rpcGetMobileVirtualMouse},
+	"setMobileVirtualMouse":    {Func: rpcSetMobileVirtualMouse, Params: []string{"layout"}},
+	"getDevModeState":          {Func: rpcGetDevModeState},
+	"setDevModeState":          {BindSession: bindDevModeSession, Params: []string{"enabled", "unlockToken"}},
+	"getSSHKeyState":           {Func: rpcGetSSHKeyState},
+	"setSSHKeyState":           {Func: rpcSetSSHKeyState, Params: []string{"sshKey"}},
+	"getApiKey":                {Func: rpcGetApiKey},
+	"setApiKey":                {Func: rpcSetApiKey, Params: []string{"apiKey"}},
+	"generateApiKey":           {Func: rpcGenerateApiKey},
+	"getTLSState":              {Func: rpcGetTLSState},
+	"setTLSState":              {Func: rpcSetTLSState, Params: []string{"state"}},
+	"setMassStorageMode":       {Func: rpcSetMassStorageMode, Params: []string{"mode"}},
+	"getMassStorageMode":       {Func: rpcGetMassStorageMode},
+	"isUpdatePending":          {Func: rpcIsUpdatePending},
+	"getUsbEmulationState":     {Func: rpcGetUsbEmulationState},
+	"setUsbEmulationState":     {Func: rpcSetUsbEmulationState, Params: []string{"enabled"}},
+	"getUsbEnhancedDetection":  {Func: rpcGetUsbEnhancedDetection},
+	"setUsbEnhancedDetection":  {Func: rpcSetUsbEnhancedDetection, Params: []string{"enabled"}},
+	"getUsbConfig":             {Func: rpcGetUsbConfig},
+	"setUsbConfig":             {Func: rpcSetUsbConfig, Params: []string{"usbConfig"}},
+	"checkMountUrl":            {Func: rpcCheckMountUrl, Params: []string{"url"}},
+	"getVirtualMediaState":     {Func: rpcGetVirtualMediaState},
+	"getStorageSpace":          {Func: rpcGetStorageSpace},
+	"getSDStorageSpace":        {Func: rpcGetSDStorageSpace},
+	"resetSDStorage":           {Func: rpcResetSDStorage},
+	"mountSDStorage":           {Func: rpcMountSDStorage},
+	"unmountSDStorage":         {Func: rpcUnmountSDStorage},
+	"formatSDStorage":          {Func: rpcFormatSDStorage, Params: []string{"confirm", "fsType"}},
+	"mountWithHTTP":            {Func: rpcMountWithHTTP, Params: []string{"url", "mode"}},
+	"mountWithWebRTC":          {Func: rpcMountWithWebRTC, Params: []string{"filename", "size", "mode"}},
+	"mountWithStorage":         {Func: rpcMountWithStorage, Params: []string{"filename", "mode"}},
+	"mountWithSDStorage":       {Func: rpcMountWithSDStorage, Params: []string{"filename", "mode"}},
+	"setAutoMountImage":        {Func: rpcSetAutoMountImage, Params: []string{"filename", "source"}},
+	"getAutoMountImage":        {Func: rpcGetAutoMountImage},
+	"confirmOtherSession":      {Func: rpcConfirmOtherSession},
+	"listStorageFiles":         {Func: rpcListStorageFiles},
+	"deleteStorageFile":        {Func: rpcDeleteStorageFile, Params: []string{"filename"}},
+	"startStorageFileUpload":   {Func: rpcStartStorageFileUpload, Params: []string{"filename", "size", "allowLowSpace"}},
+	"listSDStorageFiles":       {Func: rpcListSDStorageFiles},
+	"deleteSDStorageFile":      {Func: rpcDeleteSDStorageFile, Params: []string{"filename"}},
+	"startSDStorageFileUpload": {Func: rpcStartSDStorageFileUpload, Params: []string{"filename", "size", "allowLowSpace"}},
+	"getWakeOnLanDevices":      {Func: rpcGetWakeOnLanDevices},
+	"setWakeOnLanDevices":      {Func: rpcSetWakeOnLanDevices, Params: []string{"params"}},
+	"resetConfig":              {Func: rpcResetConfig},
+	"getConfigRaw":             {Func: rpcGetConfigRaw},
+	"setConfigRaw":             {Func: rpcSetConfigRaw, Params: []string{"configStr"}},
+	"getRtcServersConfig":      {Func: rpcGetRtcServersConfig},
+	"setStunServer":            {Func: rpcSetStunServer, Params: []string{"stun"}},
+	"setTurnServers":           {Func: rpcSetTurnServers, Params: []string{"params"}},
+	"setWebRTCUDPPorts":        {Func: rpcSetWebRTCUDPPorts, Params: []string{"params"}},
+	"getIceServers":            {Func: rpcGetIceServers},
+	"setDisplayRotation":       {Func: rpcSetDisplayRotation, Params: []string{"params"}},
+	"getDisplayRotation":       {Func: rpcGetDisplayRotation},
+	"setBacklightSettings":     {Func: rpcSetBacklightSettings, Params: []string{"params"}},
+	"getBacklightSettings":     {Func: rpcGetBacklightSettings},
+	"toggleDisplay":            {Func: rpcToggleDisplay},
+	"getDisplayState":          {Func: rpcGetDisplayState},
+	"setTimeZone":              {Func: rpcSetTimeZone, Params: []string{"timeZone"}},
+	"getTimeZone":              {Func: rpcGetTimeZone},
+	"setLedGreenMode":          {Func: rpcSetLedGreenMode, Params: []string{"mode"}},
+	"setLedYellowMode":         {Func: rpcSetLedYellowMode, Params: []string{"mode"}},
+	"getLedGreenMode":          {Func: rpcGetLedGreenMode},
+	"getLedYellowMode":         {Func: rpcGetLedYellowMode},
+	"getActiveExtension":       {Func: rpcGetActiveExtension},
+	"setActiveExtension":       {Func: rpcSetActiveExtension, Params: []string{"extensionId"}},
+	"getSerialSettings":        {Func: rpcGetSerialSettings},
+	"setSerialSettings":        {Func: rpcSetSerialSettings, Params: []string{"settings"}},
+	"connectSerial":            {Func: rpcConnectSerial},
+	"disconnectSerial":         {Func: rpcDisconnectSerial},
+	"getUsbDevices":            {Func: rpcGetUsbDevices},
+	"setUsbDevices":            {Func: rpcSetUsbDevices, Params: []string{"devices"}},
+	"setUsbDeviceState":        {Func: rpcSetUsbDeviceState, Params: []string{"device", "enabled"}},
+	"setInputMode":             {Func: rpcSetInputMode, Params: []string{"mode"}},
+	"getKeyboardLayout":        {Func: rpcGetKeyboardLayout},
+	"setKeyboardLayout":        {Func: rpcSetKeyboardLayout, Params: []string{"layout"}},
+	"getKeyboardFormFactor":    {Func: rpcGetKeyboardFormFactor},
+	"setKeyboardFormFactor":    {Func: rpcSetKeyboardFormFactor, Params: []string{"formFactor"}},
+	"getKeyboardMacros":        {Func: rpcGetKeyboardMacros},
+	"setKeyboardMacros":        {Func: rpcSetKeyboardMacros, Params: []string{"params"}},
+	"getLocalLoopbackOnly":     {Func: rpcGetLocalLoopbackOnly},
+	"setLocalLoopbackOnly":     {Func: rpcSetLocalLoopbackOnly, Params: []string{"enabled"}},
+	"getIOSettings":            {Func: rpcGetIOSettings},
+	"setIOSettings":            {Func: rpcSetIOSettings, Params: []string{"settings"}},
+	"triggerPower":             {Func: rpcTriggerPower},
+	"triggerReset":             {Func: rpcTriggerReset},
+	"setIOStatus":              {Func: rpcSetIOStatus, Params: []string{"ioName", "status"}},
+	"getIOInputStatus":         {Func: rpcGetIOInputStatus},
+	"resetIOInput":             {Func: rpcResetIOInput},
+	"getSDMountStatus":         {Func: rpcGetSDMountStatus},
+	"loginTailScale":           {Func: rpcLoginTailScale, Params: []string{"xEdge"}},
+	"logoutTailScale":          {Func: rpcLogoutTailScale},
+	"cancelTailScale":          {Func: rpcCancelTailScale},
+	"getTailScaleSettings":     {Func: rpcGetTailScaleSettings},
+	"loginZeroTier":            {Func: rpcLoginZeroTier, Params: []string{"networkID"}},
+	"logoutZeroTier":           {Func: rpcLogoutZeroTier, Params: []string{"networkID"}},
+	"getZeroTierSettings":      {Func: rpcGetZeroTierSettings},
+	"setUpdateSource":          {Func: rpcSetUpdateSource, Params: []string{"source"}},
+	"getAudioMode":             {Func: rpcGetAudioMode},
+	"setAudioMode":             {Func: rpcSetAudioMode, Params: []string{"mode"}},
+	"startFrpc":                {Func: rpcStartFrpc, Params: []string{"frpcToml"}},
+	"stopFrpc":                 {Func: rpcStopFrpc},
+	"getFrpcStatus":            {Func: rpcGetFrpcStatus},
+	"getTunnelStates":          {Func: rpcGetTunnelStates},
+	"getSystemStats":           {Func: rpcGetSystemStats},
+	"getFrpcToml":              {Func: rpcGetFrpcToml},
+	"getFrpcLog":               {Func: rpcGetFrpcLog},
+	"startNpc":                 {Func: rpcStartNpc, Params: []string{"npcArgs"}},
+	"stopNpc":                  {Func: rpcStopNpc},
+	"getNpcStatus":             {Func: rpcGetNpcStatus},
+	"getNpcArgs":               {Func: rpcGetNpcArgs},
+	"getNpcLog":                {Func: rpcGetNpcLog},
+	"startEasyTier":            {Func: rpcStartEasyTier, Params: []string{"config_mode", "name", "secret", "node", "config_file"}},
+	"stopEasyTier":             {Func: rpcStopEasyTier},
+	"getEasyTierStatus":        {Func: rpcGetEasyTierStatus},
+	"getEasyTierConfig":        {Func: rpcGetEasyTierConfig},
+	"getEasyTierLog":           {Func: rpcGetEasyTierLog},
+	"startVnt":                 {Func: rpcStartVnt, Params: []string{"config_mode", "token", "device_id", "name", "server_addr", "config_file", "model", "password"}},
+	"stopVnt":                  {Func: rpcStopVnt},
+	"getVntStatus":             {Func: rpcGetVntStatus},
+	"getVntConfig":             {Func: rpcGetVntConfig},
+	"getVntConfigFile":         {Func: rpcGetVntConfigFile},
+	"getVntLog":                {Func: rpcGetVntLog},
+	"getVntInfo":               {Func: rpcGetVntInfo},
+	"startVnt2":                {Func: rpcStartVnt2, Params: []string{"config_mode", "network_code", "device_id", "name", "server_addr", "config_file", "password", "sub_link", "ctrl_port"}},
+	"stopVnt2":                 {Func: rpcStopVnt2},
+	"getVnt2Status":            {Func: rpcGetVnt2Status},
+	"getVnt2Config":            {Func: rpcGetVnt2Config},
+	"getVnt2ConfigFile":        {Func: rpcGetVnt2ConfigFile},
+	"getVnt2Log":               {Func: rpcGetVnt2Log},
+	"getVnt2Info":              {Func: rpcGetVnt2Info},
+	"getEasyTierNodeInfo":      {Func: rpcGetEasyTierNodeInfo},
+	"startCloudflared":         {Func: rpcStartCloudflared, Params: []string{"token"}},
+	"stopCloudflared":          {Func: rpcStopCloudflared},
+	"getCloudflaredStatus":     {Func: rpcGetCloudflaredStatus},
+	"getCloudflaredLog":        {Func: rpcGetCloudflaredLog},
+	"getVpnToolSystemInfo":     {Func: rpcGetVpnToolSystemInfo},
+	"getVpnToolStatus":         {Func: rpcGetVpnToolStatus, Params: []string{"tool"}},
+	"listVpnToolReleases":      {Func: rpcListVpnToolReleases, Params: []string{"tool"}},
+	"installVpnTool":           {Func: rpcInstallVpnTool, Params: []string{"tool", "version", "assetName", "downloadURL"}},
+	"startVpnToolInstall":      {Func: rpcStartVpnToolInstall, Params: []string{"tool", "version", "assetName", "downloadURL"}},
+	"getVpnToolInstallTask":    {Func: rpcGetVpnToolInstallTask, Params: []string{"tool"}},
+	"useVpnToolVersion":        {Func: rpcUseVpnToolVersion, Params: []string{"tool", "version"}},
+	"uninstallVpnToolVersion":  {Func: rpcUninstallVpnToolVersion, Params: []string{"tool", "version"}},
+	"getStreamEncodecType":     {Func: rpcGetStreamEncodecType},
+	"setStreamEncodecType":     {Func: rpcSetStreamEncodecType, Params: []string{"encodecType"}},
+	"setVideoRc":               {Func: rpcSetVideoRc, Params: []string{"params"}},
+	"getVideoRc":               {Func: rpcGetVideoRc},
+	"setNpuAppStatus":          {Func: rpcSetNpuAppStatus, Params: []string{"enable"}},
+	"getNpuAppStatus":          {Func: rpcGetNpuAppStatus},
+	"startWireguard":           {Func: rpcStartWireguard, Params: []string{"configFile"}},
+	"stopWireguard":            {Func: rpcStopWireguard},
+	"getWireguardStatus":       {Func: rpcGetWireguardStatus},
+	"getWireguardConfig":       {Func: rpcGetWireguardConfig},
+	"getWireguardLog":          {Func: rpcGetWireguardLog},
+	"getWireguardInfo":         {Func: rpcGetWireguardInfo},
+	"getFirewallConfig":        {Func: rpcGetFirewallConfig},
+	"setFirewallConfig":        {Func: rpcSetFirewallConfig, Params: []string{"config"}},
+	"getBootStorageType":       {Func: rpcGetBootStorageType},
+	"getLocalPackageInfo":      {Func: rpcGetLocalPackageInfo},
+	"clearLocalPackage":        {Func: rpcClearLocalPackage},
+	"getNetbirdStatus":         {Func: rpcGetNetbirdStatus},
+	"startNetbird":             {Func: rpcStartNetbird},
+	"stopNetbird":              {Func: rpcStopNetbird},
+	"netbirdUp":                {Func: rpcNetbirdUp, Params: []string{"managementUrl"}},
+	"netbirdDown":              {Func: rpcNetbirdDown},
+	"getNetbirdLog":            {Func: rpcGetNetbirdLog},
+	"getNetbirdUpLog":          {Func: rpcGetNetbirdUpLog},
+	"getNetbirdStatusText":     {Func: rpcGetNetbirdStatusText},
+	"getVpnAutoStartStatus":    {Func: rpcGetVpnAutoStartStatus},
 }

@@ -1,4 +1,4 @@
-import React, { useCallback } from "react";
+import React from "react";
 import { ExclamationTriangleIcon } from "@heroicons/react/24/solid";
 import { motion, AnimatePresence } from "framer-motion";
 import { LuPlay } from "react-icons/lu";
@@ -11,8 +11,9 @@ import HdmiCordSvg from "@assets/second/hdmi-cord.svg?react";
 import XinHaoSvg from "@assets/second/xinhao.svg?react";
 import { isMobile } from "react-device-detect";
 
-import notifications from "@/notifications";
-import { useJsonRpc } from "@/hooks/useJsonRpc";
+import { useUsbWakeup } from "@/hooks/useUsbWakeup";
+import { useSettingsStore } from "@/hooks/stores";
+import { isKeyboardTapSuppressed } from "@/utils/keyboardTapGuard";
 import Card, { GridCard } from "@components/Card";
 import LoadingSpinner from "@components/LoadingSpinner";
 import { Button } from "@components/Button";
@@ -120,6 +121,13 @@ export function ConnectionFailedOverlay({
                                         }: ConnectionErrorOverlayProps)
 {
   const { $at } = useReactAt();
+  const forceHttp = useSettingsStore(state => state.forceHttp);
+  const canUseTcpFallback = import.meta.env.MODE === "device" && !forceHttp;
+  const switchTransport = (useHttp: boolean) => {
+    // Keep the current origin, scheme and login; reuse the existing HTTP mode.
+    useSettingsStore.getState().setForceHttp(useHttp);
+    window.location.reload();
+  };
   return (
     <AnimatePresence>
       {show && (
@@ -168,25 +176,39 @@ export function ConnectionFailedOverlay({
                       </ul>
                     </AntdCard>
                   </div>
-                  <div className={`flex  w-full justify-between ${isMobile ? "flex-col h-[100px]" : "flex-row"}`}>
+                  <div className="grid w-full grid-cols-1 gap-2">
                     <AntdButton
                       type="primary"
-                      // icon={<ArrowPathIcon />}
                       icon={<SuaXinSvg />}
                       iconPosition={"end"}
-                      onClick={() => setupPeerConnection()}
-                      className={isMobile ? "w-full !h-[40px]" : "w-[49%]"}
+                      onClick={() => {
+                        // In HTTP mode the stream owns its own reconnect loop, so the
+                        // only thing left to offer is a fresh start of that loop.
+                        if (forceHttp) window.location.reload();
+                        else void setupPeerConnection();
+                      }}
+                      className="w-full"
                     >
-                      {$at("Try again")}
+                      {forceHttp ? $at("Retry") : $at("Try again")}
                     </AntdButton>
 
-                    {isMobile && <div className="w-full h-[10px]"></div>}
+                    {forceHttp ? (
+                      <AntdButton className="w-full" onClick={() => switchTransport(false)}>
+                        {$at("Switch back to WebRTC")}
+                      </AntdButton>
+                    ) : (
+                      canUseTcpFallback && (
+                        <AntdButton className="w-full" onClick={() => switchTransport(true)}>
+                          {$at("Connect over TCP")}
+                        </AntdButton>
+                      )
+                    )}
+
                     <AntdButton
                       href={"https://wiki.luckfox.com/intro"}
                       icon={<TiaoZhuanSvg />}
                       iconPosition={"end"}
-                      onClick={() => setupPeerConnection()}
-                      className={isMobile ? "w-full !h-[40px]" : "w-[49%]"}
+                      className="w-full"
                     >
                       {$at("Troubleshooting Guide")}
                     </AntdButton>
@@ -274,28 +296,18 @@ export function HDMIErrorOverlay({ show, hdmiState }: HDMIErrorOverlayProps) {
   const isNoSignal = hdmiState === "no_signal";
   const isOtherError = hdmiState === "no_lock" || hdmiState === "out_of_range";
   const { $at } = useReactAt();
-  const [send] = useJsonRpc();
+  const onSendUsbWakeupSignal = useUsbWakeup();
 
   const setVirtualKeyboardEnabled = useHidStore(state => state.setVirtualKeyboardEnabled);
   const isVirtualKeyboardEnabled = useHidStore(state => state.isVirtualKeyboardEnabled);
   const allowTapToOpenVirtualKeyboard = useHidStore(state => state.allowTapToOpenVirtualKeyboard);
 
   const handleClick = () => {
+    if (isKeyboardTapSuppressed()) return;
     if (isMobile && allowTapToOpenVirtualKeyboard && !isVirtualKeyboardEnabled) {
       setVirtualKeyboardEnabled(true);
     }
   };
-
-  const onSendUsbWakeupSignal = useCallback(() => {
-    send("sendUsbWakeupSignal", {}, resp => {
-      if ("error" in resp) {
-        notifications.error(
-          `Failed to send USB wakeup signal: ${resp.error.data || "Unknown error"}`,
-        );
-        return;
-      }
-    });
-  }, [send]);
 
   return (
     <>
@@ -353,24 +365,21 @@ export function HDMIErrorOverlay({ show, hdmiState }: HDMIErrorOverlayProps) {
                         </ul>
                       </AntdCard>
                     </div>
-                    <div className={`flex  w-full justify-between ${isMobile ? "flex-col h-[100px]" : "flex-row"}`}>
-
+                    <div className="grid w-full grid-cols-1 gap-2">
                       <AntdButton
                         type="primary"
                         icon={<SuaXinSvg />}
                         iconPosition={"end"}
                         onClick={onSendUsbWakeupSignal}
-                        className={isMobile?"w-full !h-[40px]":"w-[49%]"}
+                        className="w-full"
                       >
                         {$at("Try Wakeup")}
                       </AntdButton>
-                      {isMobile&&<div className="w-full h-[10px]"></div>}
-
                       <AntdButton
                         href={"https://wiki.luckfox.com/intro"}
                         iconPosition={"end"}
                         icon={<TiaoZhuanSvg />}
-                        className={isMobile?"w-full !h-[40px]":"w-[49%]"}
+                        className="w-full"
                       >
                         {$at("Learn more")}
                       </AntdButton>

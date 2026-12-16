@@ -54,6 +54,8 @@ export interface StorageFiles {
 }
 
 interface StorageFilePageProps {
+  /** Set when the manager is embedded in a drawer that already has a title. */
+  hideTitle?: boolean;
   mediaType: "local" | "sd";
   returnTo: string;
 
@@ -83,6 +85,7 @@ export const FileManager: React.FC<StorageFilePageProps> = ({
                                                               onFormatSDStorage,
                                                               fsType,
                                                               onFsTypeChange,
+                                                              hideTitle = false,
                                                             }) => {
   const { $at } = useReactAt();
 
@@ -161,6 +164,15 @@ export const FileManager: React.FC<StorageFilePageProps> = ({
   useEffect(() => {
     syncStorage();
   }, [syncStorage]);
+
+  // The resume banner and the picker are pinned to one .incomplete file. Once the
+  // list no longer holds it (deleted, or the folder reloaded without it) the pin
+  // has to go too, otherwise every other file is rejected as the wrong one.
+  useEffect(() => {
+    if (!uploadFile) return;
+    if (onStorageFiles.some(file => file.name === uploadFile)) return;
+    setUploadFile(null);
+  }, [onStorageFiles, uploadFile]);
 
   const handleDeleteFile = useCallback((file: StorageFile) => {
     send(deleteFileMethod, { filename: file.name }, res => {
@@ -292,12 +304,14 @@ export const FileManager: React.FC<StorageFilePageProps> = ({
 
   return (
     <div className="w-full space-y-6 px-0.5">
-      <Title level={5} style={{ marginBottom: "24px" }}>
-        { (mediaType === "sd") 
-          ? $at("Manage Shared Folders in KVM MicroSD Card")
-          : $at("Manage Shared Folders in KVM Storage")
-        }
-      </Title>
+      {!hideTitle && (
+        <Title level={5} style={{ marginBottom: "24px" }}>
+          { (mediaType === "sd")
+            ? $at("Manage Shared Folders in KVM MicroSD Card")
+            : $at("Manage Shared Folders in KVM Storage")
+          }
+        </Title>
+      )}
 
       <FileListSection
         files={onStorageFiles}
